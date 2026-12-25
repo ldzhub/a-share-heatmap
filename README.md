@@ -19,7 +19,9 @@
 </p>
 
 <p align="center">
-  <img src="./public/preview.png" alt="A 股市场热力图预览" width="820" />
+  <a href="./public/preview.webp">
+    <img src="./public/preview.webp" alt="A 股市场热力图桌面与手机端预览：默认经典配色，当日行情" width="1000" />
+  </a>
 </p>
 
 ## 功能亮点
@@ -58,7 +60,14 @@ pnpm dev
 - `?borders=off`：隐藏实线边框，仅保留一级板块间隙。
 - `?borders=on`：显示完整边框。
 
-URL 参数优先于浏览器中保存的显示偏好，移除参数后会恢复本地设置。同时支持 `true` / `false` 和 `1` / `0`。
+还可以通过 `?sector=<slug>` 让热力图初始聚焦某个一级行业板块（配合 `/sector` 落地页），例如：
+
+- `/?sector=bank`：只看银行板块。
+- `/?sector=electronics&period=month`：近 20 日电子板块。
+
+支持 `bank`、`electronics`、`pharma`、`food-beverage`、`power-equipment`、`computer`、`auto`、`non-bank-financial` 八个板块，完整清单见 [行业板块热力图大全](https://dapan.app/sector)。
+
+URL 参数优先于浏览器中保存的显示偏好，移除参数后会恢复本地设置。`borders` 同时支持 `true` / `false` 和 `1` / `0`。
 
 ### WebMCP 实验支持
 
@@ -134,18 +143,22 @@ pnpm test:watch # watch 模式运行单元测试
 
 ## 数据说明
 
-项目会优先请求公开行情快照，并在服务端做秒级缓存，减少页面刷新时的接口压力。全市场接口返回的股票名册、名称、市值和行业会与价格一起解析，因此新上市股票无需手工加入。远端数据不完整时会与内置名册合并；远端不可用时则自动使用 `src/lib/data` 中的内置快照，确保页面仍可正常打开。
+项目会优先请求公开行情快照，并在服务端做秒级缓存，减少页面刷新时的接口压力。全市场接口返回的股票名册、名称、市值和行业会与价格一起解析，因此新上市股票无需手工加入。行情名册与内置名册合并，只有确认已生效的退市/旧代码替换记录才删除证券，避免行情源漏报停牌股或新股。远端不可用时自动使用 `src/lib/data` 中的内置快照，确保页面仍可正常打开。
 
 内置快照可手动刷新：
 
 ```bash
 pnpm check:data    # 只拉取并校验，不写文件
-pnpm refresh:data  # 校验通过后更新两份内置快照
+pnpm refresh:data  # 校验通过后更新行情、行业映射和上市状态三份快照
 ```
 
 仓库中的“刷新 A 股股票池”工作流会在每个工作日北京时间 18:30 自动运行，校验股票数量、代码唯一性和市值字段覆盖率，通过后提交数据变化并触发后续部署。
 
-刷新脚本优先使用东方财富全市场名册，分页时复用可用镜像并限制并发；接口连续失败时，自动切换腾讯批量行情刷新现有股票的价格、涨跌和市值。备用源保留原有名册及行业映射，不根据缺失行情删除股票；新股和退市信息待东方财富恢复后同步。腾讯有效行情覆盖不足 90% 时仍会报错，保留原文件。可用 `pnpm check:data --source=tencent` 单独验证备用源，或用 `--source=eastmoney` 严格验证主源。
+刷新脚本先独立同步沪深交易所的“终止上市”名册，再获取东方财富全市场行情；接口连续失败时，自动切换腾讯批量行情。腾讯只刷新已有股票的价格、涨跌和市值，仍会应用本次同步的退市状态；新增股票依赖全市场源。缺失行情、长期停牌、零涨跌、ST 名称、未知行业均不作为删除条件，退市整理期股票在正式摘牌前仍保留。北交所 81 开头的定向可转债等非 A 股证券也不会纳入热力图。
+
+上市状态保存在 `src/lib/data/stock-listing-status.json`，内置快照、实时股票池共用相同过滤规则。沪深名册每次刷新都校验全部分页、记录数、唯一性、日期和异常缩减；获取失败或数据不完整时中止，不覆盖原文件。已有退市记录从上游消失时也中止，需核实是否重新上市并更新保存的名册，不能仅凭“查不到退市记录”让旧行情恢复入池。确认退市的删除在原有数量保护之前完成，不放宽对意外数据丢失的保护。腾讯有效行情覆盖不足 90% 时也会中止。可用 `pnpm check:data --source=tencent` 验证备用行情路径，或用 `--source=eastmoney` 严格验证主源。
+
+**覆盖边界：** 沪深退市名册来自交易所自动同步。北交所批量接口当前不可用，北交所已核实的退市/转板记录，以及沪市历史代码变更，保存在 `scripts/lib/listing-status-supplement.json`，逐条记录生效日期和公告来源；新增北交所退市或旧代码变更需要核实公告后维护此文件，不能宣称北交所退市已全自动同步。不要通过名称包含“退”、报价时间、零成交或缺少行业猜测退市，也不要删除整个“其他”板块。转板只排除旧代码，保留仍在上市的新代码。补充记录涉及重新上市时同样需要核实并更新。
 
 ## 技术栈
 
@@ -163,14 +176,22 @@ pnpm refresh:data  # 校验通过后更新两份内置快照
   <img src="./public/sponsor/reward-cover.jpg" alt="赞赏码：请作者喝杯咖啡" width="320" />
 </p>
 
-也可以直接通过 [GitHub Sponsors](https://github.com/sponsors/wenyuanw) 支持。
+不方便扫码的话，也可以通过 [GitHub Sponsors](https://github.com/sponsors/wenyuanw) 或 Buy Me a Coffee 支持：
+
+<p align="center">
+  <a href="https://buymeacoffee.com/wenyuan">
+    <img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-支持作者-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee" />
+  </a>
+</p>
 
 感谢每一位支持项目的朋友，你们的鼓励让我更有动力持续维护和改进。
 
 <!-- supporters:start -->
 
 - [laojuelv.com](https://laojuelv.com)
-- 拾伍、LZ、Gin 等群友
+- [newkeeb.com](https://newkeeb.com)
+- [晾衣绳便签](https://www.clothesline-notes.com/)
+- SWQ、LZ、Gin 等群友
 
 <!-- supporters:end -->
 

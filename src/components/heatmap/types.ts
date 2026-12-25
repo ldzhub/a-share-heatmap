@@ -1,6 +1,6 @@
-import type { ProgressiveQuoteEvent } from "@/lib/market-heatmap";
+import type { ProgressiveQuoteEvent, QuoteValue } from "@/lib/market-heatmap";
 
-export type QuoteMap = Record<string, { price: number; changePct: number; turnoverAmount: number }>;
+export type QuoteMap = Record<string, QuoteValue>;
 
 export type QuoteStreamEvent =
   | ProgressiveQuoteEvent
@@ -15,13 +15,6 @@ export type QuoteLoadProgress = {
   totalCount: number;
 };
 
-export type PendingQuoteCommit = {
-  quotes: QuoteMap;
-  loadedCount: number;
-  totalCount: number;
-  updatedAt: string;
-};
-
 export const inspectorSortKeys = ["changeDesc", "changeAsc", "changeAbs", "turnover", "name"] as const;
 export type InspectorSortKey = (typeof inspectorSortKeys)[number];
 
@@ -33,6 +26,7 @@ export type InspectorStockItem = {
   changePct: number | null;
   turnoverAmount: number;
   marketCap: number;
+  valueSource?: QuoteValue["valueSource"];
 };
 
 export type StockRect = {
@@ -148,4 +142,5 @@ export type ShareLogoRaster =
 export type CanvasTextLine = {
   text: string;
   font: string;
+  fillStyle?: string;
 };

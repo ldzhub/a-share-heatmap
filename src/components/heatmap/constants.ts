@@ -1,4 +1,4 @@
-import { heatmapPeriodKeys, marketKeys, type HeatmapPeriodKey, type MarketKey } from "@/lib/market-heatmap";
+import { heatmapPeriodKeys, marketKeys, type HeatmapPeriodKey, type MarketKey } from "@/lib/heatmap-model";
 
 import type { ChangeRangeFilter, DisplayMode, QuoteMap, ThemeColorKey } from "./types";
 
@@ -17,8 +17,12 @@ export const changeRangeFilterStorageKey = "heatmap-change-range-filter";
 export const filterOpenModeStorageKey = "heatmap-filter-open-mode";
 export const thumbnailModeStorageKey = "heatmap-thumbnail-mode";
 export const headerTrendStatsStorageKey = "heatmap-header-trend-stats";
-export const heatmapBordersStorageKey = "heatmap-borders";
+// v2: borderless became the default; the v1 key held an auto-saved "on" for every visitor.
+export const heatmapBordersStorageKey = "heatmap-borders-v2";
 export const heatmapBordersQueryKey = "borders";
+export const heatmapMarketQueryKey = "market";
+export const heatmapPeriodQueryKey = "period";
+export const heatmapSectorQueryKey = "sector";
 export const refreshIntervalStorageKey = "heatmap-refresh-interval";
 export const defaultRefreshIntervalSeconds = 8;
 export const minRefreshIntervalSeconds = 3;
@@ -84,31 +88,31 @@ export const heatmapCanvasThemes: Record<
   }
 > = {
   dark: {
-    backgroundStart: "#171b22",
-    backgroundEnd: "#10141b",
-    boardFill: "#20252d",
-    subBoardFill: "rgba(18, 23, 31, 0.62)",
-    subBoardBorder: "rgba(148, 163, 184, 0.3)",
+    backgroundStart: "#12161e",
+    backgroundEnd: "#0d1016",
+    boardFill: "#171c25",
+    subBoardFill: "rgba(16, 20, 28, 0.62)",
+    subBoardBorder: "rgba(148, 163, 184, 0.14)",
     activeSubBoardStroke: "#5eead4",
     activeSubBoardInner: "rgba(8, 47, 73, 0.92)",
-    boardBorder: "rgba(148, 163, 184, 0.48)",
+    boardBorder: "rgba(148, 163, 184, 0.24)",
     activeBoardStroke: "#f6d36d",
     highlightOuter: "rgba(2, 6, 23, 0.92)",
     highlightInner: "#f8fafc",
-    chrome: "#10141b",
+    chrome: "#0d1016",
   },
   light: {
-    backgroundStart: "#f6f8fb",
-    backgroundEnd: "#e8eef6",
+    backgroundStart: "#eef2f7",
+    backgroundEnd: "#e6ebf2",
     boardFill: "#d8e0eb",
     subBoardFill: "rgba(255, 255, 255, 0.82)",
-    subBoardBorder: "rgba(100, 116, 139, 0.26)",
+    subBoardBorder: "rgba(100, 116, 139, 0.14)",
     activeSubBoardStroke: "#0f766e",
     activeSubBoardInner: "rgba(15, 118, 110, 0.28)",
-    boardBorder: "rgba(71, 85, 105, 0.34)",
+    boardBorder: "rgba(71, 85, 105, 0.2)",
     activeBoardStroke: "#b45309",
     highlightOuter: "rgba(15, 23, 42, 0.42)",
     highlightInner: "#ffffff",
-    chrome: "#e8eef6",
+    chrome: "#e6ebf2",
   },
 };
