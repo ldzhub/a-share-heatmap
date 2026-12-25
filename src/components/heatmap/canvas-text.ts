@@ -33,16 +33,45 @@ export function drawClippedText(
   context.restore();
 }
 
-export function fitTextToWidth(context: CanvasRenderingContext2D, text: string, maxWidth: number) {
+// Stock and sector labels reuse the same fonts for many hover/pan frames.
+// Width does not depend on text alignment, canvas translation or baseline.
+let widthCaches = new WeakMap<CanvasRenderingContext2D, Map<string, number>>();
+
+export function clearTextWidthCache() {
+  widthCaches = new WeakMap();
+}
+
+function measureWidth(context: CanvasRenderingContext2D, text: string) {
+  let cache = widthCaches.get(context);
+  if (!cache) {
+    cache = new Map();
+    widthCaches.set(context, cache);
+  }
+  const key = context.font + "\0" + text;
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  const width = context.measureText(text).width;
+  if (cache.size >= 8192) cache.clear();
+  cache.set(key, width);
+  return width;
+}
+
+export function fitTextToWidth(
+  context: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  minChars = 1
+) {
   if (maxWidth <= 0 || text.length === 0) {
     return "";
   }
 
-  if (context.measureText(text).width <= maxWidth) {
+  if (measureWidth(context, text) <= maxWidth) {
     return text;
   }
 
-  let low = 1;
+  const requiredChars = Math.min(text.length, Math.max(1, minChars));
+  let low = requiredChars;
   let high = text.length;
   let best = "";
 
@@ -50,7 +79,7 @@ export function fitTextToWidth(context: CanvasRenderingContext2D, text: string, 
     const mid = Math.floor((low + high) / 2);
     const candidate = text.slice(0, mid);
 
-    if (context.measureText(candidate).width <= maxWidth) {
+    if (measureWidth(context, candidate) <= maxWidth) {
       best = candidate;
       low = mid + 1;
     } else {
@@ -62,8 +91,12 @@ export function fitTextToWidth(context: CanvasRenderingContext2D, text: string, 
     return best;
   }
 
+  if (requiredChars > 1) {
+    return "";
+  }
+
   const firstCharacter = text.slice(0, 1);
-  return context.measureText(firstCharacter).width <= maxWidth ? firstCharacter : "";
+  return measureWidth(context, firstCharacter) <= maxWidth ? firstCharacter : "";
 }
 
 export function fitFontSizeToWidth(
@@ -79,7 +112,7 @@ export function fitFontSizeToWidth(
   }
 
   context.font = heatmapFont(weight, preferredSize);
-  const preferredWidth = context.measureText(text).width;
+  const preferredWidth = measureWidth(context, text);
 
   if (preferredWidth <= maxWidth) {
     return preferredSize;
@@ -131,6 +164,9 @@ export function drawCenteredTextStack(
   context.textBaseline = "alphabetic";
 
   for (const line of measuredLines) {
+    if (line.fillStyle) {
+      context.fillStyle = line.fillStyle;
+    }
     context.font = line.font;
     drawClippedText(
       context,
@@ -185,21 +221,23 @@ export function drawSectorHeaderLabel(
   const clipHeight = Math.max(0, rect.titleHeight - (compact ? 2 : 4));
   const trendText = formatBoardTrendCounts(messages, advanceCount, declineCount);
   const changeText = compact && rect.width < 132 ? formatCompactChange(changePct) : formatChange(changePct);
+  const statsWeight = compact ? 550 : 650;
 
   context.textBaseline = "middle";
-  context.font = heatmapFont(650, statsFontSize);
-  const trendWidth = context.measureText(trendText).width;
-  const changeWidth = context.measureText(changeText).width;
+  context.font = heatmapFont(statsWeight, statsFontSize);
+  const trendWidth = measureWidth(context, trendText);
+  const changeWidth = measureWidth(context, changeText);
   const statsGap = compact ? 5 : 7;
+  // Rise/fall counts stay on top-level sector headers only; sub-sector headers keep just the change.
   const canShowTrend =
-    showStats && available > (compact ? 108 : 148) && trendWidth + changeWidth + statsGap < available * 0.64;
+    showStats && !compact && available > (compact ? 108 : 148) && trendWidth + changeWidth + statsGap < available * 0.64;
   const canShowChange = showStats && available > (compact ? 72 : 96);
   const statsWidth = canShowChange ? changeWidth + (canShowTrend ? trendWidth + statsGap : 0) : 0;
   const nameMaxWidth = Math.max(0, available - (statsWidth > 0 ? statsWidth + (compact ? 6 : 8) : 0));
 
-  context.fillStyle = "rgba(247, 250, 252, 0.96)";
+  context.fillStyle = compact ? "rgba(255, 255, 255, 0.86)" : "rgba(255, 255, 255, 0.97)";
   context.textAlign = "left";
-  context.font = heatmapFont(700, fontSize);
+  context.font = heatmapFont(compact ? 550 : 700, fontSize);
   const fittedName = fitTextToWidth(context, name, nameMaxWidth);
   if (fittedName) {
     drawClippedText(context, fittedName, rect.x + leftPad, centerY, clipX, clipY, clipWidth, clipHeight);
@@ -209,13 +247,15 @@ export function drawSectorHeaderLabel(
     return;
   }
 
-  context.font = heatmapFont(650, statsFontSize);
+  context.fillStyle = compact ? "rgba(255, 255, 255, 0.78)" : "rgba(255, 255, 255, 0.94)";
+  context.font = heatmapFont(statsWeight, statsFontSize);
   context.textAlign = "right";
   const statsRight = rect.x + rect.width - rightPad;
   drawClippedText(context, changeText, statsRight, centerY, clipX, clipY, clipWidth, clipHeight);
 
   if (canShowTrend) {
-    context.fillStyle = "rgba(247, 250, 252, 0.86)";
+    context.fillStyle = "rgba(255, 255, 255, 0.74)";
+    context.font = heatmapFont(550, statsFontSize);
     drawClippedText(
       context,
       trendText,
@@ -423,6 +463,7 @@ export function drawStockLabel(
   const changePct = quote?.changePct ?? stock.changePct;
   const displayWidth = stock.width * zoomScale;
   const displayHeight = stock.height * zoomScale;
+  if (displayWidth < 30 || displayHeight < 12) return;
   const screenUnit = 1 / zoomScale;
   const clipPaddingPx = displayWidth > 110 ? 5 : displayWidth > 54 ? 3 : 2;
   const textInsetXPx = displayWidth > 110 ? 6 : displayWidth > 54 ? 4 : 3;
@@ -433,60 +474,68 @@ export function drawStockLabel(
   const clipWidth = Math.max(0, stock.width - clipPadding * 2);
   const clipHeight = Math.max(0, stock.height - clipPadding * 2);
 
-  if (displayWidth < 16 || displayHeight < 8 || clipWidth <= 2 || clipHeight <= 2) {
+  // Cells too small for legible text stay blank; zooming in reveals their labels.
+  if (clipWidth <= 2 || clipHeight <= 2) {
     return;
   }
 
   const hasLargeLabel = displayWidth >= 108 && displayHeight >= 58;
   const hasStackedLabel = displayWidth >= 28 && displayHeight >= 20;
-  const hasInlineLabel = displayWidth >= 24 && displayHeight >= 10;
-  const titleWeight = highlighted ? 800 : 700;
-  const detailWeight = highlighted ? 750 : 650;
+  const titleWeight = highlighted ? 750 : 650;
+  const detailWeight = highlighted ? 650 : 550;
+  const minNameChars = stock.name.length >= 2 ? 2 : 1;
 
   context.save();
   try {
-    context.fillStyle = "rgba(247, 250, 252, 0.96)";
-    context.shadowColor = "rgba(0, 0, 0, 0.42)";
-    context.shadowBlur = (displayHeight < 14 ? 0.45 : 1.2) * screenUnit;
+    context.fillStyle = "rgba(255, 255, 255, 0.97)";
+    context.shadowColor = "rgba(0, 0, 0, 0.28)";
+    context.shadowBlur = (displayHeight < 14 ? 0.45 : 1.5) * screenUnit;
     context.shadowOffsetY = 0.6 * screenUnit;
 
     if (hasLargeLabel) {
       const preferredTitleSize =
-        clamp(Math.floor(Math.min(displayWidth, displayHeight) * 0.26), 15, 30) * screenUnit;
+        clamp(Math.floor(Math.min(displayWidth, displayHeight) * 0.23), 13, 24) * screenUnit;
       const titleSize = fitFontSizeToWidth(
         context,
         stock.name,
         titleWeight,
         preferredTitleSize,
-        Math.max(12 * screenUnit, preferredTitleSize * 0.66),
+        Math.max(11 * screenUnit, preferredTitleSize * 0.66),
         clipWidth
       );
       const detailSize = Math.min(
-        clamp(Math.floor(Math.min(displayWidth, displayHeight) * 0.19), 11, 23) * screenUnit,
-        titleSize * 1.08
+        clamp(Math.floor(Math.min(displayWidth, displayHeight) * 0.16), 10.5, 17) * screenUnit,
+        titleSize * 0.9
       );
       const centerX = stock.x + stock.width / 2;
       const centerY = stock.y + stock.height / 2;
       const titleFont = heatmapFont(titleWeight, titleSize);
       context.font = titleFont;
+      const fittedTitle = fitTextToWidth(context, stock.name, clipWidth, minNameChars);
+      if (!fittedTitle) {
+        return;
+      }
       const lines: Array<CanvasTextLine & { fallbackFontSize: number }> = [
         {
-          text: fitTextToWidth(context, stock.name, clipWidth),
+          text: fittedTitle,
           font: titleFont,
+          fillStyle: "rgba(255, 255, 255, 0.97)",
           fallbackFontSize: titleSize,
         },
         {
           text: formatChange(changePct),
           font: heatmapFont(detailWeight, detailSize),
+          fillStyle: "rgba(255, 255, 255, 0.87)",
           fallbackFontSize: detailSize,
         },
       ];
 
       if (displayWidth > 180 && displayHeight > 100) {
-        const priceSize = Math.max(11 * screenUnit, detailSize - 1 * screenUnit);
+        const priceSize = Math.max(10.5 * screenUnit, detailSize - 1 * screenUnit);
         lines.push({
           text: formatPrice(price),
-          font: heatmapFont(550, priceSize),
+          font: heatmapFont(500, priceSize),
+          fillStyle: "rgba(255, 255, 255, 0.72)",
           fallbackFontSize: priceSize,
         });
       }
@@ -496,7 +545,7 @@ export function drawStockLabel(
         lines,
         centerX,
         centerY,
-        Math.max(3 * screenUnit, Math.min(titleSize, detailSize) * 0.12),
+        Math.max(3 * screenUnit, Math.min(titleSize, detailSize) * 0.15),
         {
           x: stock.x + clipPadding,
           y: stock.y + clipPadding,
@@ -509,26 +558,33 @@ export function drawStockLabel(
 
     if (hasStackedLabel) {
       const preferredTitleSize =
-        clamp(Math.floor(Math.min(displayWidth * 0.19, displayHeight * 0.43)), 7.5, 16) * screenUnit;
+        clamp(Math.floor(Math.min(displayWidth * 0.19, displayHeight * 0.4)), 8.5, 14) * screenUnit;
+      const titleMaxWidth = clipWidth - (textInsetX - clipPadding);
       const titleSize = fitFontSizeToWidth(
         context,
         stock.name,
         titleWeight,
         preferredTitleSize,
-        Math.max(6.5 * screenUnit, preferredTitleSize * 0.72),
-        clipWidth - (textInsetX - clipPadding)
+        Math.max(7.5 * screenUnit, preferredTitleSize * 0.75),
+        titleMaxWidth
       );
       const detailSize = Math.min(
-        clamp(Math.floor(displayHeight * 0.33), 7, 13) * screenUnit,
-        titleSize * 1.08
+        clamp(Math.floor(displayHeight * 0.31), 7.5, 12) * screenUnit,
+        titleSize * 0.96
       );
 
       context.textAlign = "left";
       context.textBaseline = "alphabetic";
       context.font = heatmapFont(titleWeight, titleSize);
+      const fittedName = fitTextToWidth(context, stock.name, titleMaxWidth, minNameChars);
+      if (!fittedName) {
+        return;
+      }
+
+      context.fillStyle = "rgba(255, 255, 255, 0.96)";
       drawClippedText(
         context,
-        fitTextToWidth(context, stock.name, clipWidth - (textInsetX - clipPadding)),
+        fittedName,
         stock.x + textInsetX,
         stock.y + textInsetY + titleSize,
         stock.x + clipPadding,
@@ -537,7 +593,8 @@ export function drawStockLabel(
         clipHeight
       );
 
-      if (displayHeight >= 20) {
+      if (displayHeight >= 22) {
+        context.fillStyle = "rgba(255, 255, 255, 0.85)";
         context.font = heatmapFont(detailWeight, detailSize);
         drawClippedText(
           context,
@@ -553,71 +610,49 @@ export function drawStockLabel(
       return;
     }
 
-    if (hasInlineLabel) {
-      const fontSize =
-        clamp(Math.floor(Math.min(displayWidth * 0.18, displayHeight * 0.68)), 6.5, 11) * screenUnit;
-      const changeText = formatCompactChange(changePct);
-      const gap = 3 * screenUnit;
+    const fontSize =
+      clamp(Math.floor(Math.min(displayWidth * 0.18, displayHeight * 0.64)), 7.5, 11) * screenUnit;
+    const changeText = formatCompactChange(changePct);
+    const gap = 3 * screenUnit;
 
-      context.textAlign = "left";
-      context.textBaseline = "middle";
-      context.font = heatmapFont(detailWeight, fontSize);
+    context.textAlign = "left";
+    context.textBaseline = "middle";
+    context.font = heatmapFont(detailWeight, fontSize);
 
-      const changeWidth = context.measureText(changeText).width;
-      const canShowChange = displayWidth >= 32 && changeWidth + gap < clipWidth * 0.72;
-      const nameMaxWidth = canShowChange ? Math.max(0, clipWidth - changeWidth - gap) : clipWidth;
-      const fittedName = fitTextToWidth(context, stock.name, nameMaxWidth);
-      const labelY = stock.y + stock.height / 2 + fontSize * 0.06;
-
-      if (fittedName) {
-        drawClippedText(
-          context,
-          fittedName,
-          stock.x + textInsetX,
-          labelY,
-          stock.x + clipPadding,
-          stock.y + clipPadding,
-          clipWidth,
-          clipHeight
-        );
-      }
-
-      if (canShowChange) {
-        context.textAlign = "right";
-        drawClippedText(
-          context,
-          changeText,
-          stock.x + stock.width - textInsetX,
-          labelY,
-          stock.x + clipPadding,
-          stock.y + clipPadding,
-          clipWidth,
-          clipHeight
-        );
-      }
+    const changeWidth = measureWidth(context, changeText);
+    const canShowChange = displayWidth >= 46 && changeWidth + gap < clipWidth * 0.62;
+    const nameMaxWidth = canShowChange ? Math.max(0, clipWidth - changeWidth - gap) : clipWidth;
+    const fittedName = fitTextToWidth(context, stock.name, nameMaxWidth, minNameChars);
+    if (!fittedName) {
       return;
     }
+    const labelY = stock.y + stock.height / 2 + fontSize * 0.06;
 
-    if (displayWidth >= 18 && displayHeight >= 8) {
-      const fontSize = clamp(Math.floor(displayHeight * 0.72), 6, 9) * screenUnit;
+    context.fillStyle = "rgba(255, 255, 255, 0.95)";
+    drawClippedText(
+      context,
+      fittedName,
+      stock.x + textInsetX,
+      labelY,
+      stock.x + clipPadding,
+      stock.y + clipPadding,
+      clipWidth,
+      clipHeight
+    );
 
-      context.textAlign = "left";
-      context.textBaseline = "middle";
-      context.font = heatmapFont(detailWeight, fontSize);
-      const fittedName = fitTextToWidth(context, stock.name, clipWidth);
-
-      if (fittedName) {
-        drawClippedText(
-          context,
-          fittedName,
-          stock.x + textInsetX,
-          stock.y + stock.height / 2 + fontSize * 0.06,
-          stock.x + clipPadding,
-          stock.y + clipPadding,
-          clipWidth,
-          clipHeight
-        );
-      }
+    if (canShowChange) {
+      context.fillStyle = "rgba(255, 255, 255, 0.84)";
+      context.textAlign = "right";
+      drawClippedText(
+        context,
+        changeText,
+        stock.x + stock.width - textInsetX,
+        labelY,
+        stock.x + clipPadding,
+        stock.y + clipPadding,
+        clipWidth,
+        clipHeight
+      );
     }
   } finally {
     context.restore();

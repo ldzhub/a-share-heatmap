@@ -10,7 +10,6 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import {
-  Camera,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -36,7 +35,9 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import dynamic from "next/dynamic";
+import Link from "next/link";
 
+import { useHeatmapSeed } from "@/hooks/use-heatmap-seed";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { getMessages, type Locale } from "@/lib/i18n";
@@ -67,14 +68,11 @@ import {
   periodDataUnavailableCode,
   watchlistMaxCount,
   watchlistUniverseKey,
-  getBundledSnapshotTreemap,
   type HeatmapPeriodKey,
+  type HeatmapStockNode,
   type HeatmapUniverse,
-  type MarketDataSource,
-  type MarketKey,
-  type MarketOverviewResponse,
   type TreemapResponse,
-} from "@/lib/market-heatmap";
+} from "@/lib/heatmap-model";
 import {
   parseStoredWatchlist,
   parseWatchlistExportPayload,
@@ -83,8 +81,11 @@ import {
   type WatchlistItem,
 } from "@/lib/watchlist";
 import { useHeatmapWebMcp } from "@/hooks/use-heatmap-webmcp";
+import { useHeatmapViewData } from "@/hooks/use-heatmap-view-data";
 import { GitHubMark } from "@/components/heatmap/github-mark";
 import { InspectorHeaderSparkline, InspectorSortControls } from "@/components/heatmap/inspector-parts";
+import { StockList } from "@/components/heatmap/stock-list";
+import { isDoubleTap, type Tap } from "@/components/heatmap/tap";
 import { MobileStockSheet } from "@/components/heatmap/mobile-stock-sheet";
 import { HeatmapLoadingOverlay } from "@/components/heatmap/loading-overlay";
 import { RewardTipTrigger } from "@/components/heatmap/reward-tip";
@@ -115,6 +116,9 @@ import {
   headerTrendStatsStorageKey,
   heatmapBordersQueryKey,
   heatmapBordersStorageKey,
+  heatmapMarketQueryKey,
+  heatmapPeriodQueryKey,
+  heatmapSectorQueryKey,
   heatmapCanvasThemes,
   legendTicks,
   marketOptions,
@@ -122,13 +126,13 @@ import {
   minZoom,
   mobileMaxZoom,
   periodStorageKey,
-  progressiveQuoteCommitIntervalMs,
   refreshIntervalStorageKey,
   risingOnlyValue,
   themeColors,
   thumbnailModeStorageKey,
   trendFilterStorageKey,
 } from "@/components/heatmap/constants";
+import { getBoardNameBySlug } from "@/data/boards";
 import {
   compareInspectorStocks,
   cycleInspectorSortKey,
@@ -171,13 +175,13 @@ import {
   binaryTreemap,
   buildSectorVisualStats,
   countStockTrends,
-  createEmptyWatchlistTreemap,
   filterTreemapByStockPredicate,
   groupStocksBySubBoard,
   sectorStatsKey,
   weightedAverageChange,
 } from "@/components/heatmap/treemap";
 import {
+  clearTextWidthCache,
   drawSectorHeaderLabel,
   drawSectorThumbnailLabel,
   drawStockLabel,
@@ -185,13 +189,11 @@ import {
 } from "@/components/heatmap/canvas-text";
 import {
   canvasToBlob,
-  drawShareLogoRaster,
   loadShareLogoRaster,
-  readQuoteStream,
   useIsMobile,
-  usePollWhileVisible,
 } from "@/components/heatmap/stream";
 import { clamp } from "@/lib/utils";
+import { addShareBackground } from "@/components/heatmap/share-background";
 import {
   type BoardRect,
   type ChangeRangeFilter,
@@ -201,12 +203,9 @@ import {
   type InspectorSortKey,
   type InspectorStockItem,
   type MarketOverview,
-  type MarketSummary,
-  type PendingQuoteCommit,
   type PriceColorMode,
-  type QuoteLoadProgress,
-  type QuoteMap,
   type ScreenshotPreview,
+  type ShareLogoRaster,
   type SettingsTab,
   type StockRect,
   type SubBoardRect,
@@ -232,7 +231,12 @@ const SettingsDrawer = dynamic(
   { ssr: false }
 );
 
-export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
+const noStocks: HeatmapStockNode[] = [];
+
+export function MarketHeatmap({ locale: initialLocale, seedVersion }: {
+  locale: Locale;
+  seedVersion: string;
+}) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const inspectorListRef = useRef<HTMLDivElement | null>(null);
@@ -256,6 +260,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
   const [market, setMarket] = useState<HeatmapUniverse>("all");
   const [period, setPeriod] = useState<HeatmapPeriodKey>("day");
   const [watchlist, setWatchlist] = useState<WatchlistItem[]>([]);
+  const watchlistCodes = useMemo(() => watchlist.map((item) => item.code), [watchlist]);
+  const isWatchlist = market === watchlistUniverseKey;
   const [boardFilter, setBoardFilter] = useState<string[]>([]);
   const [trendFilter, setTrendFilter] = useState(allTrendsValue);
   const [changeRangeFilter, setChangeRangeFilter] = useState<ChangeRangeFilter>(emptyChangeRangeFilter);
@@ -264,34 +270,45 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
   const [sizeMode, setSizeMode] = useState<HeatmapSizeMode>("marketCap");
   const [thumbnailMode, setThumbnailMode] = useState(false);
   const [headerTrendStats, setHeaderTrendStats] = useState(true);
-  const [heatmapBordersPreference, setHeatmapBordersPreference] = useState(true);
+  const [heatmapBordersPreference, setHeatmapBordersPreference] = useState(false);
   const [heatmapBordersUrlOverride, setHeatmapBordersUrlOverride] = useState<boolean | null>(null);
   const heatmapBorders = heatmapBordersUrlOverride ?? heatmapBordersPreference;
   const [refreshIntervalSeconds, setRefreshIntervalSeconds] = useState(defaultRefreshIntervalSeconds);
-  const [marketSummaries, setMarketSummaries] = useState<Partial<Record<MarketKey, MarketSummary>>>({});
-  const [treemapData, setTreemapData] = useState<TreemapResponse | null>(null);
-  const [quotes, setQuotes] = useState<QuoteMap>({});
-  const [settledQuotes, setSettledQuotes] = useState<QuoteMap>({});
-  const [quoteLoadProgress, setQuoteLoadProgress] = useState<QuoteLoadProgress | null>(null);
-  const [dataSource, setDataSource] = useState<MarketDataSource | null>(null);
-  // The bundled sample snapshot is fetched once on mount and reused as an instant
-  // pre-preference fallback so the very first render can already paint a full Canvas.
-  const [initialSnapshot] = useState<TreemapResponse | null>(() => getBundledSnapshotTreemap());
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const periodDataUnavailable = error === periodDataUnavailableCode;
+  const seed = useHeatmapSeed(seedVersion);
+  const initialSnapshot = seed?.tree ?? null;
+  const seedStocks = seed?.stocks ?? noStocks;
   const [refreshRequestId, setRefreshRequestId] = useState(0);
-  const [updatedAt, setUpdatedAt] = useState("");
+  const {
+    treemapData, quotes, settledQuotes, quoteLoadProgress, dataSource, updatedAt,
+    loading, error, marketSummaries, summaryStatus,
+  } = useHeatmapViewData({
+    enabled: preferencesReady && seed !== undefined, market, period, watchlistCodes, seedStocks,
+    seedVersion: seed ? seedVersion : "",
+    refreshIntervalSeconds, refreshRequestId, errorMessage: messages.errorLoad,
+  });
+  const periodDataUnavailable = error === periodDataUnavailableCode;
   // Set once the Canvas has painted the bundled sample — from then on the sample
   // stays visible instead of being masked by the full-screen loading overlay.
-  const [samplePainted, setSamplePainted] = useState(false);;
+  const [samplePainted, setSamplePainted] = useState(false);
 
   const [canvasSize, setCanvasSize] = useState({ width: 1200, height: 760 });
   const [view, setView] = useState({ scale: 1, x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [sharePreview, setSharePreview] = useState<ScreenshotPreview | null>(null);
+  const [sharePreviews, setSharePreviews] = useState<{
+    plain: ScreenshotPreview;
+    background: ScreenshotPreview;
+  } | null>(null);
+  const [shareBackgroundEnabled, setShareBackgroundEnabled] = useState(true);
+  const sharePreview = sharePreviews
+    ? sharePreviews[shareBackgroundEnabled ? "background" : "plain"]
+    : null;
   const [sharePending, setSharePending] = useState(false);
+  const [shareDialogOpen, setShareDialogOpen] = useState(false);
+  const [shareError, setShareError] = useState(false);
+  const [shareAspectRatio, setShareAspectRatio] = useState(16 / 9);
+  const shareRequestRef = useRef(0);
+  const shareCloseButtonRef = useRef<HTMLButtonElement>(null);
 
   const [hoveredStockCode, setHoveredStockCode] = useState<string | null>(null);
   const [hoveredBoardName, setHoveredBoardName] = useState<string | null>(null);
@@ -345,12 +362,6 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
   const lastStockRectsRef = useRef<StockRect[]>([]);
   const lastBoardRectsRef = useRef<BoardRect[]>([]);
   const lastSubBoardRectsRef = useRef<SubBoardRect[]>([]);
-  const quoteStreamRef = useRef<{ key: string; controller: AbortController } | null>(null);
-  const marketSummaryControllerRef = useRef<AbortController | null>(null);
-  const pendingQuoteCommitRef = useRef<PendingQuoteCommit | null>(null);
-  const quoteCommitTimerRef = useRef<number | null>(null);
-  const quoteCommitFrameRef = useRef<number | null>(null);
-  const lastQuoteCommitAtRef = useRef(0);
   const sidebarFilterTriggerRef = useRef<HTMLButtonElement>(null);
   const filterTriggerRefs = useMemo(() => [sidebarFilterTriggerRef], []);
   const filterHoverOpenTimerRef = useRef<number | null>(null);
@@ -380,9 +391,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     pinchCenterY: number;
     pinchWorldX: number;
     pinchWorldY: number;
-    lastTapTs: number;
-    lastTapX: number;
-    lastTapY: number;
+    lastTap: Tap | null;
   }>({
     mode: "idle",
     startClientX: 0,
@@ -399,9 +408,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     pinchCenterY: 0,
     pinchWorldX: 0,
     pinchWorldY: 0,
-    lastTapTs: 0,
-    lastTapX: 0,
-    lastTapY: 0,
+    lastTap: null,
   });
 
   const handleHeatmapBordersChange = useCallback((enabled: boolean) => {
@@ -425,6 +432,11 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     window.addEventListener("popstate", syncFromUrl);
     return () => window.removeEventListener("popstate", syncFromUrl);
   }, []);
+
+  // Deep-link values from ?market= / ?period= / ?sector=; cleared once the user picks another value.
+  const urlMarketRef = useRef<string | null>(null);
+  const urlPeriodRef = useRef<string | null>(null);
+  const urlSectorRef = useRef<string | null>(null);
 
   useEffect(() => {
     try {
@@ -518,6 +530,26 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     } catch {
       /* Preferences are optional. */
     } finally {
+      // URL parameters also work in embeds where browser storage is blocked.
+      const queryParams = new URLSearchParams(window.location.search);
+      const queryMarket = queryParams.get(heatmapMarketQueryKey);
+      if (queryMarket && isHeatmapUniverse(queryMarket)) {
+        urlMarketRef.current = queryMarket;
+        setMarket(queryMarket);
+      }
+      const queryPeriod = queryParams.get(heatmapPeriodQueryKey);
+      if (queryPeriod && isHeatmapPeriodKey(queryPeriod)) {
+        urlPeriodRef.current = queryPeriod;
+        setPeriod(queryPeriod);
+      }
+      const querySector = queryParams.get(heatmapSectorQueryKey);
+      if (querySector) {
+        const sectorName = getBoardNameBySlug(querySector);
+        if (sectorName) {
+          urlSectorRef.current = sectorName;
+          setBoardFilter([sectorName]);
+        }
+      }
       setPreferencesReady(true);
     }
   }, []);
@@ -647,6 +679,14 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     } catch {
       /* Preferences are optional. */
     }
+    if (urlMarketRef.current && market !== urlMarketRef.current) {
+      urlMarketRef.current = null;
+      const url = new URL(window.location.href);
+      if (url.searchParams.has(heatmapMarketQueryKey)) {
+        url.searchParams.delete(heatmapMarketQueryKey);
+        window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+      }
+    }
   }, [market, preferencesReady]);
 
   useEffect(() => {
@@ -669,6 +709,14 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     } catch {
       /* Preferences are optional. */
     }
+    if (urlPeriodRef.current && period !== urlPeriodRef.current) {
+      urlPeriodRef.current = null;
+      const url = new URL(window.location.href);
+      if (url.searchParams.has(heatmapPeriodQueryKey)) {
+        url.searchParams.delete(heatmapPeriodQueryKey);
+        window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+      }
+    }
   }, [period, preferencesReady]);
 
   useEffect(() => {
@@ -679,6 +727,14 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
       window.sessionStorage.setItem(boardFilterStorageKey, JSON.stringify(boardFilter));
     } catch {
       /* Preferences are optional. */
+    }
+    if (urlSectorRef.current && JSON.stringify(boardFilter) !== JSON.stringify([urlSectorRef.current])) {
+      urlSectorRef.current = null;
+      const url = new URL(window.location.href);
+      if (url.searchParams.has(heatmapSectorQueryKey)) {
+        url.searchParams.delete(heatmapSectorQueryKey);
+        window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+      }
     }
   }, [boardFilter, preferencesReady]);
 
@@ -749,269 +805,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     });
   }, []);
 
-  const watchlistCodes = useMemo(() => watchlist.map((item) => item.code), [watchlist]);
   const watchlistCodeSet = useMemo(() => new Set(watchlistCodes), [watchlistCodes]);
-  const isWatchlist = market === watchlistUniverseKey;
-
-  const clearScheduledQuoteCommit = useCallback(() => {
-    if (quoteCommitTimerRef.current !== null) {
-      window.clearTimeout(quoteCommitTimerRef.current);
-      quoteCommitTimerRef.current = null;
-    }
-    if (quoteCommitFrameRef.current !== null) {
-      window.cancelAnimationFrame(quoteCommitFrameRef.current);
-      quoteCommitFrameRef.current = null;
-    }
-  }, []);
-
-  const flushPendingQuoteCommit = useCallback(() => {
-    const pending = pendingQuoteCommitRef.current;
-    if (!pending) {
-      return;
-    }
-
-    pendingQuoteCommitRef.current = null;
-    lastQuoteCommitAtRef.current = window.performance.now();
-    setQuotes((current) => ({ ...current, ...pending.quotes }));
-    setQuoteLoadProgress({
-      active: true,
-      loadedCount: pending.loadedCount,
-      totalCount: pending.totalCount,
-    });
-    if (pending.updatedAt) {
-      setUpdatedAt(pending.updatedAt);
-    }
-    setDataSource((current) => (current === "direct" ? current : "stale"));
-  }, []);
-
-  const scheduleQuoteCommit = useCallback(
-    (immediate = false) => {
-      if (quoteCommitTimerRef.current !== null || quoteCommitFrameRef.current !== null) {
-        return;
-      }
-
-      const queueFrame = () => {
-        quoteCommitTimerRef.current = null;
-        if (quoteCommitFrameRef.current !== null) {
-          return;
-        }
-        quoteCommitFrameRef.current = window.requestAnimationFrame(() => {
-          quoteCommitFrameRef.current = null;
-          flushPendingQuoteCommit();
-        });
-      };
-
-      const elapsed = window.performance.now() - lastQuoteCommitAtRef.current;
-      const delay = immediate ? 0 : Math.max(0, progressiveQuoteCommitIntervalMs - elapsed);
-      if (delay === 0) {
-        queueFrame();
-        return;
-      }
-
-      quoteCommitTimerRef.current = window.setTimeout(queueFrame, delay);
-    },
-    [flushPendingQuoteCommit]
-  );
-
-  const fetchTreemap = useCallback(
-    async (nextMarket: HeatmapUniverse, nextPeriod: HeatmapPeriodKey, codes: string[]) => {
-      if (nextMarket === watchlistUniverseKey) {
-        if (codes.length === 0) {
-          setTreemapData(createEmptyWatchlistTreemap(nextPeriod));
-          setQuotes({});
-          setSettledQuotes({});
-          setQuoteLoadProgress(null);
-          setUpdatedAt("");
-          setDataSource(null);
-          return;
-        }
-
-        const params = new URLSearchParams({
-          period: nextPeriod,
-          codes: codes.join(","),
-        });
-        const response = await fetch(`/api/heatmap/treemap?${params.toString()}`);
-        if (!response.ok) {
-          if (response.status === 503) throw new Error(periodDataUnavailableCode);
-          throw new Error(messages.errorLoad);
-        }
-
-        const payload = (await response.json()) as TreemapResponse;
-        setTreemapData(payload);
-        if (payload.source === "fallback") {
-          setUpdatedAt((current) => current || payload.updatedAt);
-          setDataSource((current) => current ?? payload.source);
-        } else {
-          setUpdatedAt(payload.updatedAt);
-          setDataSource(payload.source);
-        }
-        return;
-      }
-
-      const response = await fetch(`/api/heatmap/treemap?market=${nextMarket}&period=${nextPeriod}`);
-      if (!response.ok) {
-        if (response.status === 503) throw new Error(periodDataUnavailableCode);
-        throw new Error(messages.errorLoad);
-      }
-
-      const payload = (await response.json()) as TreemapResponse;
-      setTreemapData(payload);
-      if (payload.source === "fallback") {
-        setUpdatedAt((current) => current || payload.updatedAt);
-        setDataSource((current) => current ?? payload.source);
-      } else {
-        setUpdatedAt(payload.updatedAt);
-        setDataSource(payload.source);
-      }
-    },
-    [messages.errorLoad]
-  );
-
-  const fetchProgressiveQuotes = useCallback(
-    async (
-      nextMarket: HeatmapUniverse,
-      nextPeriod: HeatmapPeriodKey,
-      codes: string[],
-      refreshId: number
-    ) => {
-      if (nextMarket === watchlistUniverseKey) {
-        if (codes.length === 0) {
-          setQuotes({});
-          setSettledQuotes({});
-          setQuoteLoadProgress(null);
-          return;
-        }
-      }
-
-      const requestKey = `${nextMarket}:${nextPeriod}:${codes.join(",")}:${refreshId}`;
-      if (quoteStreamRef.current?.key === requestKey) {
-        return;
-      }
-
-      quoteStreamRef.current?.controller.abort();
-      clearScheduledQuoteCommit();
-      pendingQuoteCommitRef.current = null;
-      lastQuoteCommitAtRef.current = 0;
-      const controller = new AbortController();
-      quoteStreamRef.current = { key: requestKey, controller };
-      setQuoteLoadProgress({ active: true, loadedCount: 0, totalCount: 0 });
-
-      const params = new URLSearchParams({ period: nextPeriod });
-      if (nextMarket === watchlistUniverseKey) {
-        params.set("codes", codes.join(","));
-      } else {
-        params.set("market", nextMarket);
-      }
-
-      const receivedQuotes: QuoteMap = {};
-      let hasReceivedQuotes = false;
-      let completed = false;
-
-      try {
-        const response = await fetch(`/api/heatmap/quotes/stream?${params.toString()}`, {
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (!response.ok) {
-          throw new Error(messages.errorLoad);
-        }
-
-        await readQuoteStream(response, (event) => {
-          if (event.type === "start") {
-            setQuoteLoadProgress({ active: true, loadedCount: 0, totalCount: event.totalCount });
-            return;
-          }
-
-          if (event.type === "quotes") {
-            const isFirstBatch = !hasReceivedQuotes;
-            hasReceivedQuotes = true;
-            Object.assign(receivedQuotes, event.quotes);
-            const pending = pendingQuoteCommitRef.current ?? {
-              quotes: {},
-              loadedCount: event.loadedCount,
-              totalCount: event.totalCount,
-              updatedAt: "",
-            };
-            Object.assign(pending.quotes, event.quotes);
-            pending.loadedCount = event.loadedCount;
-            pending.totalCount = event.totalCount;
-            pending.updatedAt = event.updatedAt || pending.updatedAt;
-            pendingQuoteCommitRef.current = pending;
-            scheduleQuoteCommit(isFirstBatch);
-            return;
-          }
-
-          if (event.type === "complete") {
-            completed = true;
-            clearScheduledQuoteCommit();
-            flushPendingQuoteCommit();
-            setSettledQuotes((current) => ({ ...current, ...receivedQuotes }));
-            setQuoteLoadProgress({
-              active: false,
-              loadedCount: event.loadedCount,
-              totalCount: event.totalCount,
-            });
-            if (event.updatedAt) {
-              setUpdatedAt(event.updatedAt);
-            }
-            setDataSource(event.source);
-            setError((current) => current === periodDataUnavailableCode ? current : null);
-            return;
-          }
-
-          throw new Error(
-            event.message === periodDataUnavailableCode ? periodDataUnavailableCode : messages.errorLoad
-          );
-        });
-
-        if (!completed && !controller.signal.aborted) {
-          throw new Error(messages.errorLoad);
-        }
-      } catch (streamError) {
-        if (controller.signal.aborted) {
-          return;
-        }
-        clearScheduledQuoteCommit();
-        flushPendingQuoteCommit();
-        setQuoteLoadProgress((current) =>
-          current ? { ...current, active: false } : current
-        );
-        throw streamError;
-      } finally {
-        if (quoteStreamRef.current?.controller === controller) {
-          quoteStreamRef.current = null;
-        }
-      }
-    },
-    [clearScheduledQuoteCommit, flushPendingQuoteCommit, messages.errorLoad, scheduleQuoteCommit]
-  );
-
-  const fetchMarketSummaries = useCallback(async (nextPeriod: HeatmapPeriodKey) => {
-    marketSummaryControllerRef.current?.abort();
-    const controller = new AbortController();
-    marketSummaryControllerRef.current = controller;
-    const response = await fetch(`/api/heatmap/overview?period=${nextPeriod}`, {
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      throw new Error(messages.errorLoad);
-    }
-
-    const payload = (await response.json()) as MarketOverviewResponse;
-    const next: Partial<Record<MarketKey, MarketSummary>> = {};
-
-    for (const item of payload.markets) {
-      next[item.market] = {
-        changePct: item.changePct,
-        stockCount: item.stockCount,
-        updatedAt: item.updatedAt,
-      };
-    }
-
-    if (!controller.signal.aborted) {
-      setMarketSummaries(next);
-    }
-  }, [messages.errorLoad]);
 
   useEffect(() => {
     document.documentElement.classList.add("heatmap-page-active");
@@ -1024,15 +818,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
   }, []);
 
   const retryDataLoad = useCallback(() => {
-    setError(null);
     setRefreshRequestId((current) => current + 1);
   }, []);
-
-  useEffect(() => {
-    if (inspectorListRef.current) {
-      inspectorListRef.current.scrollTop = 0;
-    }
-  }, [activeBoardName, inspectorSortKey]);
 
   useEffect(() => {
     refreshSize();
@@ -1087,11 +874,25 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
 
   useEffect(() => {
     return () => {
-      if (sharePreview) {
-        URL.revokeObjectURL(sharePreview.url);
+      if (sharePreviews) {
+        URL.revokeObjectURL(sharePreviews.plain.url);
+        URL.revokeObjectURL(sharePreviews.background.url);
       }
     };
-  }, [sharePreview]);
+  }, [sharePreviews]);
+
+  useEffect(() => () => { shareRequestRef.current += 1; }, []);
+
+  useEffect(() => {
+    if (!shareDialogOpen) return;
+    const previouslyFocused = document.activeElement;
+    shareCloseButtonRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (previouslyFocused instanceof HTMLElement && previouslyFocused.isConnected) {
+        previouslyFocused.focus({ preventScroll: true });
+      }
+    };
+  }, [shareDialogOpen]);
 
   useEffect(() => {
     function stopPan() {
@@ -1110,110 +911,16 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     };
   }, []);
 
-  const quoteQueryKey = `${market}:${period}:${isWatchlist ? watchlistCodes.join(",") : ""}`;
-
-  // Overview includes every market, so switching markets or watchlist entries
-  // must retain it. Only a period change invalidates these values.
   useEffect(() => {
-    setMarketSummaries({});
-    return () => marketSummaryControllerRef.current?.abort();
-  }, [period]);
-
-  useEffect(() => {
-    quoteStreamRef.current?.controller.abort();
-    quoteStreamRef.current = null;
-    clearScheduledQuoteCommit();
-    pendingQuoteCommitRef.current = null;
-    lastQuoteCommitAtRef.current = 0;
-    setQuotes({});
-    setSettledQuotes({});
-    setQuoteLoadProgress(null);
-
-    return () => {
-      quoteStreamRef.current?.controller.abort();
-      quoteStreamRef.current = null;
-      clearScheduledQuoteCommit();
-      pendingQuoteCommitRef.current = null;
-    };
-  }, [clearScheduledQuoteCommit, quoteQueryKey]);
-
-  useEffect(() => {
-    if (!preferencesReady) {
-      return;
-    }
-
-    let cancelled = false;
-
-    async function loadTreemap() {
-      setError(null);
-      setTreemapData((current) => current?.period === period ? current : null);
-      setHoveredStockCode(null);
-      setHoveredBoardName(null);
-      setHoveredBoardTitleName(null);
-      setHoveredSubBoardName(null);
-      setSelectedStockCode(null);
-      setSelectedBoardName(null);
-      setSelectedSubBoardName(null);
-
-      if (market === watchlistUniverseKey && watchlistCodes.length === 0) {
-        setTreemapData(createEmptyWatchlistTreemap(period));
-        setQuotes({});
-        setUpdatedAt("");
-        setDataSource(null);
-        setLoading(false);
-        return;
-      }
-
-      setLoading(true);
-      setError(null);
-
-      try {
-        await fetchTreemap(market, period, watchlistCodes);
-      } catch (error) {
-        if (!cancelled) {
-          setError(error instanceof Error ? error.message : messages.errorLoad);
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      }
-    }
-
-    loadTreemap();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [fetchTreemap, market, messages.errorLoad, period, preferencesReady, refreshRequestId, watchlistCodes]);
-
-  usePollWhileVisible(
-    useCallback(async () => {
-      if (!preferencesReady) {
-        return;
-      }
-      try {
-        await fetchProgressiveQuotes(market, period, watchlistCodes, refreshRequestId);
-      } catch (error) {
-        setError(error instanceof Error ? error.message : messages.errorLoad);
-      }
-    }, [fetchProgressiveQuotes, market, messages.errorLoad, period, preferencesReady, refreshRequestId, watchlistCodes]),
-    refreshIntervalSeconds * 1000
-  );
-
-  usePollWhileVisible(
-    useCallback(async () => {
-      if (!preferencesReady) {
-        return;
-      }
-      try {
-        await fetchMarketSummaries(period);
-      } catch {
-        // Keep existing summaries if the refresh fails.
-      }
-    }, [fetchMarketSummaries, period, preferencesReady]),
-    refreshIntervalSeconds * 1000
-  );
+    if (!preferencesReady) return;
+    setHoveredStockCode(null);
+    setHoveredBoardName(null);
+    setHoveredBoardTitleName(null);
+    setHoveredSubBoardName(null);
+    setSelectedStockCode(null);
+    setSelectedBoardName(null);
+    setSelectedSubBoardName(null);
+  }, [market, period, preferencesReady, refreshRequestId, watchlistCodes]);
 
   useEffect(() => {
     if (!treemapData || boardFilter.length === 0) {
@@ -1253,10 +960,10 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
   }, []);
 
   const commitChangeRangeInputs = useCallback(
-    (minRaw = changeRangeMinInput, maxRaw = changeRangeMaxInput) => {
+    () => {
       applyChangeRange({
-        min: parseChangeRangeInput(minRaw, changeRangeFilter.min),
-        max: parseChangeRangeInput(maxRaw, changeRangeFilter.max),
+        min: parseChangeRangeInput(changeRangeMinInput, changeRangeFilter.min),
+        max: parseChangeRangeInput(changeRangeMaxInput, changeRangeFilter.max),
       });
     },
     [applyChangeRange, changeRangeFilter.max, changeRangeFilter.min, changeRangeMaxInput, changeRangeMinInput]
@@ -1486,13 +1193,13 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
 
   // Before live data arrives, fall back to the bundled sample snapshot so the canvas
   // always has a full heatmap to paint — even on the very first render.
-  const visibleTreemapData = useMemo<TreemapResponse | null>(() => {
-    if (!treemapData || treemapData.period !== period) {
-      return initialSnapshot;
-    }
+  const weightedTreemapData = treemapData ?? (market === "all" && period === "day" ? initialSnapshot : null);
 
-    if (initialSnapshot && boardFilter.length === 0 && trendFilter === allTrendsValue && !isChangeRangeActive(changeRangeFilter)) {
-      return treemapData;
+  const visibleTreemapData = useMemo<TreemapResponse | null>(() => {
+    if (!weightedTreemapData) return null;
+
+    if (boardFilter.length === 0 && trendFilter === allTrendsValue && !isChangeRangeActive(changeRangeFilter)) {
+      return weightedTreemapData;
     }
 
     const applyBoardFilter = (data: TreemapResponse) => {
@@ -1572,12 +1279,15 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
       );
     };
 
-    let result = applyBoardFilter(treemapData);
+    let result = applyBoardFilter(weightedTreemapData);
     result = applyTrendFilter(result);
     result = applyChangeRangeFilter(result);
     return result;
-  }, [boardFilter, changeRangeFilter, initialSnapshot, period, settledQuotes, trendFilter, treemapData]);
+  }, [boardFilter, changeRangeFilter, settledQuotes, trendFilter, weightedTreemapData]);
 
+  const statsPending = visibleTreemapData?.source === "fallback" ||
+    (summaryStatus === "pending" && visibleTreemapData === treemapData);
+  const statsFromStocks = summaryStatus === "fromStocks" && visibleTreemapData === treemapData;
   const marketOverview = useMemo<MarketOverview | null>(() => {
     if (!visibleTreemapData || periodDataUnavailable || visibleTreemapData.period !== period) {
       return null;
@@ -1594,17 +1304,21 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
   }, [periodDataUnavailable, period, visibleTreemapData]);
 
   const sizedTreemapData = useMemo(
-    () => (visibleTreemapData ? applySizeModeToTreemapData(visibleTreemapData, settledQuotes, sizeMode) : null),
+    () => visibleTreemapData && sizeMode === "turnover"
+      ? applySizeModeToTreemapData(visibleTreemapData, settledQuotes, sizeMode)
+      : visibleTreemapData,
     [settledQuotes, sizeMode, visibleTreemapData]
   );
 
+  // Summary-only changes share nodes and must not lay out thousands of stocks again.
+  const sizedNodes = sizedTreemapData?.nodes;
   const sectorVisualStats = useMemo(
-    () => buildSectorVisualStats(sizedTreemapData, quotes),
-    [quotes, sizedTreemapData]
+    () => buildSectorVisualStats(sizedNodes ? { nodes: sizedNodes } : null, quotes),
+    [quotes, sizedNodes]
   );
 
   const layout = useMemo(() => {
-    if (!sizedTreemapData) {
+    if (!sizedNodes) {
       return {
         stockRects: [] as StockRect[],
         boardRects: [] as BoardRect[],
@@ -1617,7 +1331,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     const stockRects: StockRect[] = [];
 
     const boardBoxes = binaryTreemap(
-      sizedTreemapData.nodes.map((board) => ({ item: board, value: board.value })),
+      sizedNodes.map((board) => ({ item: board, value: board.value })),
       0,
       0,
       canvasSize.width,
@@ -1785,7 +1499,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     }
 
     return { stockRects, boardRects, subBoardRects };
-  }, [canvasSize.height, canvasSize.width, heatmapBorders, market, sizedTreemapData, thumbnailMode]);
+  }, [canvasSize.height, canvasSize.width, heatmapBorders, market, sizedNodes, thumbnailMode]);
 
   useEffect(() => {
     lastStockRectsRef.current = layout.stockRects;
@@ -1859,7 +1573,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
           price: quote?.price ?? stock.price,
           changePct: quote?.changePct ?? stock.changePct,
           turnoverAmount: quote?.turnoverAmount ?? stock.turnoverAmount ?? 0,
-          marketCap: stock.value,
+          marketCap: quote?.value ?? stock.value,
+          valueSource: quote?.valueSource ?? stock.valueSource,
         };
       })
       .sort((left, right) => compareInspectorStocks(left, right, inspectorSortKey));
@@ -1885,7 +1600,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
       price: highlightedQuote?.price ?? highlightedStock.price,
       changePct: highlightedQuote?.changePct ?? highlightedStock.changePct,
       turnoverAmount: highlightedQuote?.turnoverAmount ?? 0,
-      marketCap: highlightedStock.value,
+      marketCap: highlightedQuote?.value ?? highlightedStock.value,
+      valueSource: highlightedQuote?.valueSource,
     };
 
     const rest = activeBoardStocks.filter((stock) => stock.code !== highlightedStock.code);
@@ -2105,23 +1821,31 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     };
   }, [inspectorStocks.length, inspectorStyle, isMobile, selectedBoardName]);
 
+  const stockColors = useMemo(() => layout.stockRects.map((stock) =>
+    getHeatColor(activeHeatTheme, quotes[stock.code]?.changePct ?? stock.changePct, priceColorMode, displayMode)
+  ), [activeHeatTheme, displayMode, layout.stockRects, priceColorMode, quotes]);
+
+  const zoomUntil = useRef(0);
+  const previewPainted = useRef(false);
+  const paintedQuotes = useRef(false);
   useEffect(() => {
+    document.fonts.addEventListener("loadingdone", clearTextWidthCache);
+    return () => document.fonts.removeEventListener("loadingdone", clearTextWidthCache);
+  }, []);
+
+  const paintCanvas = useCallback((preview: boolean) => {
     const canvas = canvasRef.current;
-    if (!canvas) {
-      return;
-    }
-
-    const frame = window.requestAnimationFrame(() => {
-      const context = canvas.getContext("2d");
-      if (!context) {
-        return;
-      }
-
+    const context = canvas?.getContext("2d");
+    if (!canvas || !context) return;
     const pixelRatio = Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
-    canvas.width = Math.floor(canvasSize.width * pixelRatio);
-    canvas.height = Math.floor(canvasSize.height * pixelRatio);
-    canvas.style.width = `${canvasSize.width}px`;
-    canvas.style.height = `${canvasSize.height}px`;
+    const width = Math.floor(canvasSize.width * pixelRatio);
+    const height = Math.floor(canvasSize.height * pixelRatio);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    const cssWidth = canvasSize.width + "px";
+    const cssHeight = canvasSize.height + "px";
+    if (canvas.style.width !== cssWidth) canvas.style.width = cssWidth;
+    if (canvas.style.height !== cssHeight) canvas.style.height = cssHeight;
 
     const background = context.createLinearGradient(0, 0, canvas.width, canvas.height);
     background.addColorStop(0, heatmapCanvasTheme.backgroundStart);
@@ -2159,12 +1883,26 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     }
 
     if (!thumbnailMode) {
-      for (const stock of layout.stockRects) {
+      const tileSeamStroke = displayMode === "light" ? "rgba(255, 255, 255, 0.12)" : "rgba(0, 0, 0, 0.11)";
+      const tileSeamWidth = 0.6 / view.scale;
+      for (let index = 0; index < layout.stockRects.length; index++) {
+        const stock = layout.stockRects[index];
         if (!intersectsBounds(stock, viewportBounds)) continue;
         const quote = quotes[stock.code];
-        const changePct = quote?.changePct ?? stock.changePct;
-        context.fillStyle = getHeatColor(activeHeatTheme, changePct, priceColorMode, displayMode);
+        context.fillStyle = stockColors[index];
         context.fillRect(stock.x, stock.y, stock.width, stock.height);
+
+        if (!heatmapBorders && stock.width * view.scale > 22 && stock.height * view.scale > 16) {
+          context.strokeStyle = tileSeamStroke;
+          context.lineWidth = tileSeamWidth;
+          const halfSeam = tileSeamWidth / 2;
+          context.strokeRect(
+            stock.x + halfSeam,
+            stock.y + halfSeam,
+            Math.max(0, stock.width - tileSeamWidth),
+            Math.max(0, stock.height - tileSeamWidth)
+          );
+        }
 
         const isHighlighted = !heatmapBorders && highlightedStock?.code === stock.code;
         if (isHighlighted) {
@@ -2183,10 +1921,16 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
           }
         }
 
-        drawStockLabel(context, stock, view.scale, isHighlighted, quote);
+        // During zoom keep the selected stock and easily readable labels.
+        // The final frame and exports always use the full label rules.
+        if (!preview || isHighlighted || (stock.width * view.scale >= 58 && stock.height * view.scale >= 20)) {
+          drawStockLabel(context, stock, view.scale, isHighlighted, quote);
+        }
       }
     }
 
+    const subBoardSeamStroke = displayMode === "light" ? "rgba(0, 0, 0, 0.08)" : "rgba(0, 0, 0, 0.16)";
+    const subBoardSeamWidth = 0.75 / view.scale;
     for (const subBoard of layout.subBoardRects) {
       if (!intersectsBounds(subBoard, viewportBounds)) continue;
       const stats =
@@ -2199,7 +1943,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
           activeHeatTheme,
           stats.changePct,
           priceColorMode,
-          displayMode
+          displayMode,
+          "sub"
         );
         context.fillRect(subBoard.x, subBoard.y, subBoard.width, subBoard.titleHeight);
       }
@@ -2215,9 +1960,20 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
           Math.max(0, subBoard.width - 1),
           Math.max(0, subBoard.height - 1)
         );
-      } else if (isActiveSubBoard && thumbnailMode) {
-        context.fillStyle = displayMode === "light" ? "rgba(255, 255, 255, 0.24)" : "rgba(255, 255, 255, 0.14)";
-        context.fillRect(subBoard.x, subBoard.y, subBoard.width, subBoard.height);
+      } else {
+        if (isActiveSubBoard && thumbnailMode) {
+          context.fillStyle = displayMode === "light" ? "rgba(255, 255, 255, 0.24)" : "rgba(255, 255, 255, 0.14)";
+          context.fillRect(subBoard.x, subBoard.y, subBoard.width, subBoard.height);
+        }
+        context.strokeStyle = subBoardSeamStroke;
+        context.lineWidth = subBoardSeamWidth;
+        const halfSeam = subBoardSeamWidth / 2;
+        context.strokeRect(
+          subBoard.x + halfSeam,
+          subBoard.y + halfSeam,
+          Math.max(0, subBoard.width - subBoardSeamWidth),
+          Math.max(0, subBoard.height - subBoardSeamWidth)
+        );
       }
 
       if (heatmapBorders && isActiveSubBoard) {
@@ -2246,6 +2002,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
       }
     }
 
+    const boardHeaderHairline = displayMode === "light" ? "rgba(0, 0, 0, 0.10)" : "rgba(0, 0, 0, 0.22)";
+    const hairlineHeight = 1 / view.scale;
     for (const board of layout.boardRects) {
       if (!intersectsBounds(board, viewportBounds)) continue;
       const stats = sectorVisualStats.boards.get(board.name) ?? board;
@@ -2254,12 +2012,23 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
       const showDrillHint = isAllBoardsSelected && board.width > 72 && board.titleHeight > 10;
 
       if (board.titleHeight > 0) {
-        context.fillStyle = getBoardHeaderColor(activeHeatTheme, stats.changePct, priceColorMode, displayMode);
+        context.fillStyle = getBoardHeaderColor(
+          activeHeatTheme,
+          stats.changePct,
+          priceColorMode,
+          displayMode,
+          "primary"
+        );
         context.fillRect(board.x, board.y, board.width, board.titleHeight);
 
         if (isActiveBoard || isTitleHovered) {
-          context.fillStyle = isTitleHovered ? "rgba(255, 255, 255, 0.22)" : "rgba(255, 255, 255, 0.12)";
+          context.fillStyle = isTitleHovered ? "rgba(255, 255, 255, 0.20)" : "rgba(255, 255, 255, 0.10)";
           context.fillRect(board.x, board.y, board.width, board.titleHeight);
+        }
+
+        if (!heatmapBorders) {
+          context.fillStyle = boardHeaderHairline;
+          context.fillRect(board.x, board.y + board.titleHeight - hairlineHeight, board.width, hairlineHeight);
         }
       }
 
@@ -2290,7 +2059,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
         });
 
         if (showDrillHint) {
-          context.fillStyle = isTitleHovered || isActiveBoard ? "rgba(255, 255, 255, 0.95)" : "rgba(247, 250, 252, 0.72)";
+          context.fillStyle = isTitleHovered || isActiveBoard ? "rgba(255, 255, 255, 0.95)" : "rgba(255, 255, 255, 0.68)";
           context.font = heatmapFont(700, Math.max(10, clamp(Math.floor(board.titleHeight * 0.52), 10, 15)));
           context.textAlign = "right";
           context.textBaseline = "middle";
@@ -2323,13 +2092,15 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
 
     context.restore();
 
-    // First successful paint of any data makes the sample Canvas authoritative —
-    // hide the full-screen loading overlay from then on so it never masks the bars.
-      setSamplePainted(true);
-    });
-
-    return () => window.cancelAnimationFrame(frame);
+    previewPainted.current = preview;
+    if (!paintedQuotes.current && layout.stockRects.length && Object.keys(quotes).length > 0) {
+      paintedQuotes.current = true;
+      performance.clearMarks("heatmap:first-quotes-painted");
+      performance.mark("heatmap:first-quotes-painted");
+    }
+    if (layout.boardRects.length) setSamplePainted(true);
   }, [
+    stockColors,
     canvasSize.height,
     canvasSize.width,
     activeBoardName,
@@ -2355,6 +2126,24 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     view.x,
     view.y,
   ]);
+
+  useEffect(() => {
+    let settle: number | undefined;
+    let frame = window.requestAnimationFrame(() => {
+      const remaining = zoomUntil.current - performance.now();
+      const preview = remaining > 0 && !thumbnailMode && view.scale > 1;
+      paintCanvas(preview);
+      if (preview) {
+        settle = window.setTimeout(() => {
+          frame = window.requestAnimationFrame(() => paintCanvas(false));
+        }, remaining);
+      }
+    });
+    return () => {
+      window.clearTimeout(settle);
+      window.cancelAnimationFrame(frame);
+    };
+  }, [paintCanvas, thumbnailMode, view.scale]);
 
   const toWorldPoint = useCallback(
     (screenX: number, screenY: number) => ({
@@ -2569,6 +2358,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
       const cursorX = event.clientX - bounds.left;
       const cursorY = event.clientY - bounds.top;
 
+      zoomUntil.current = performance.now() + 150;
       setView((current) => {
         const step = event.deltaY < 0 ? 0.16 : -0.16;
         const nextScale = clamp(current.scale + step, minZoom, maxZoom);
@@ -2753,6 +2543,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
 
       if (event.touches.length === 2) {
         event.preventDefault();
+        state.lastTap = null;
         const bounds = canvasEl.getBoundingClientRect();
         const center = midpoint(event.touches);
         const cursorX = center.x - bounds.left;
@@ -2796,6 +2587,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
           return;
         }
 
+        zoomUntil.current = performance.now() + 150;
         const ratio = currentDistance / state.startDistance;
         const nextScale = clamp(state.startScale * ratio, minZoom, maxZoom);
         const rawX = state.pinchCenterX - state.pinchWorldX * nextScale;
@@ -2856,36 +2648,19 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     function onTouchEnd(event: TouchEvent) {
       const state = touchStateRef.current;
 
-      if (state.mode === "tap" && !state.moved && Date.now() - state.startTs < 350) {
-        const now = Date.now();
-        const sinceLastTap = now - state.lastTapTs;
-        const tapDistance = Math.hypot(
-          state.startClientX - state.lastTapX,
-          state.startClientY - state.lastTapY
-        );
-
-        if (state.lastTapTs > 0 && sinceLastTap < 320 && tapDistance < 32) {
-          const consumed = handleCanvasDoubleTap(state.startClientX, state.startClientY);
-          state.lastTapTs = 0;
-          state.lastTapX = 0;
-          state.lastTapY = 0;
-          if (consumed) {
-            // The canvas already has `touch-action: none`, which suppresses
-            // the browser's default double-tap-zoom, so we don't need to
-            // call preventDefault here (the touchend listener is passive).
-            if (event.touches.length === 0) {
-              state.mode = "idle";
-              state.moved = false;
-            }
-            return;
-          }
-        } else {
-          state.lastTapTs = now;
-          state.lastTapX = state.startClientX;
-          state.lastTapY = state.startClientY;
+      if (event.type === "touchend" && state.mode === "tap" && !state.moved && Date.now() - state.startTs < 350) {
+        // A synthetic click after opening the sheet can hit its backdrop and immediately close it.
+        if (isMobile && event.cancelable) {
+          event.preventDefault();
         }
-
-        handleCanvasTap(state.startClientX, state.startClientY);
+        const tap = { clientX: state.startClientX, clientY: state.startClientY, timeStamp: event.timeStamp };
+        const doubleTap = isDoubleTap(state.lastTap, tap);
+        state.lastTap = doubleTap ? null : tap;
+        if (!doubleTap || !handleCanvasDoubleTap(tap.clientX, tap.clientY)) {
+          handleCanvasTap(tap.clientX, tap.clientY);
+        }
+      } else {
+        state.lastTap = null;
       }
 
       if (event.touches.length === 0) {
@@ -2907,7 +2682,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
 
     canvas.addEventListener("touchstart", onTouchStart, { passive: false });
     canvas.addEventListener("touchmove", onTouchMove, { passive: false });
-    canvas.addEventListener("touchend", onTouchEnd, { passive: true });
+    canvas.addEventListener("touchend", onTouchEnd, { passive: false });
     canvas.addEventListener("touchcancel", onTouchEnd, { passive: true });
 
     return () => {
@@ -2916,7 +2691,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
       canvas.removeEventListener("touchend", onTouchEnd);
       canvas.removeEventListener("touchcancel", onTouchEnd);
     };
-  }, [canvasSize.height, canvasSize.width, handleCanvasDoubleTap, handleCanvasTap, maxZoom]);
+  }, [canvasSize.height, canvasSize.width, handleCanvasDoubleTap, handleCanvasTap, isMobile, maxZoom]);
 
   const onDoubleClick = useCallback(
     (event: ReactMouseEvent<HTMLCanvasElement>) => {
@@ -3017,10 +2792,39 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
       return;
     }
 
+    const requestId = ++shareRequestRef.current;
+    const isCurrentRequest = () => shareRequestRef.current === requestId;
+    shareCloseButtonRef.current?.focus({ preventScroll: true });
+    setShareDialogOpen(true);
     setSharePending(true);
+    setShareError(false);
+    setSharePreviews(null);
+    setShareBackgroundEnabled(true);
+    setShareAspectRatio(sourceCanvas.width / Math.max(1, sourceCanvas.height));
+    let logoRaster: ShareLogoRaster | null = null;
+    const previewUrls: string[] = [];
+    let previewsPublished = false;
 
     try {
-      const pixelRatio = sourceCanvas.width / Math.max(1, canvasSize.width);
+      // Freeze the chart before loading assets so both variants share one snapshot.
+      if (previewPainted.current || zoomUntil.current > performance.now()) {
+        zoomUntil.current = 0;
+        paintCanvas(false);
+      }
+      const snapshotCanvas = document.createElement("canvas");
+      snapshotCanvas.width = sourceCanvas.width;
+      snapshotCanvas.height = sourceCanvas.height;
+      const snapshotContext = snapshotCanvas.getContext("2d");
+      if (!snapshotContext) {
+        throw new Error("Snapshot context unavailable");
+      }
+      snapshotContext.drawImage(sourceCanvas, 0, 0);
+      // Let React commit and the browser paint the dialog before composing the PNGs.
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => { setTimeout(resolve, 0); });
+      });
+      if (!isCurrentRequest()) return;
+      const pixelRatio = snapshotCanvas.width / Math.max(1, canvasSize.width);
       const baseWidth = Math.max(1, canvasSize.width);
       const cssFontPx = clamp(baseWidth * 0.0085, 9, 11);
       const cssHorizontalPadding = clamp(baseWidth * 0.008, 6, 12);
@@ -3030,8 +2834,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
       const bottomPadding = cssBandPadding * pixelRatio;
       const fontPx = cssFontPx * pixelRatio;
       const exportCanvas = document.createElement("canvas");
-      exportCanvas.width = Math.round(sourceCanvas.width + horizontalPadding * 2);
-      exportCanvas.height = Math.round(sourceCanvas.height + topPadding + bottomPadding);
+      exportCanvas.width = Math.round(snapshotCanvas.width + horizontalPadding * 2);
+      exportCanvas.height = Math.round(snapshotCanvas.height + topPadding + bottomPadding);
 
       const context = exportCanvas.getContext("2d");
       if (!context) {
@@ -3043,20 +2847,26 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
       background.addColorStop(1, isLightMode ? heatmapCanvasThemes.light.backgroundEnd : "#0f1319");
       context.fillStyle = background;
       context.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
-      context.drawImage(sourceCanvas, horizontalPadding, topPadding);
+      context.drawImage(snapshotCanvas, horizontalPadding, topPadding);
 
       let domainStartX = horizontalPadding;
       try {
-        const logoRaster = await loadShareLogoRaster();
+        logoRaster = await loadShareLogoRaster();
+      } catch {
+        /* optional: share without logo if asset fails */
+      }
+      if (!isCurrentRequest()) return;
+      const logoImage = logoRaster
+        ? logoRaster.kind === "bitmap" ? logoRaster.bitmap : logoRaster.image
+        : undefined;
+      if (logoImage) {
         const logoSize = Math.min(
           Math.max(fontPx * 1.55, topPadding * 0.32),
           topPadding * 0.68
         );
         const logoY = (topPadding - logoSize) / 2;
-        drawShareLogoRaster(context, logoRaster, horizontalPadding, logoY, logoSize, logoSize);
+        context.drawImage(logoImage, horizontalPadding, logoY, logoSize, logoSize);
         domainStartX = horizontalPadding + logoSize + fontPx * 0.65;
-      } catch {
-        /* optional: share without logo if asset fails */
       }
 
       const shareTitle =
@@ -3093,30 +2903,48 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
       context.fillText(shareTitle, rightEdge, footerY);
       context.restore();
 
-      const blob = await canvasToBlob(exportCanvas);
-      const url = URL.createObjectURL(blob);
+      // Encode both versions of this snapshot so toggling never captures newer quotes.
+      const [blob, backgroundBlob] = await Promise.all([
+        canvasToBlob(exportCanvas),
+        canvasToBlob(addShareBackground(snapshotCanvas, pixelRatio, {
+          title: messages.title,
+          subtitle: `${getPeriodLabel(messages, period)}  ·  ${formatShareTimestamp(updatedAt)}`,
+          logo: logoImage,
+        })),
+      ]);
+      if (!isCurrentRequest()) return;
+      const plainUrl = URL.createObjectURL(blob);
+      const backgroundUrl = URL.createObjectURL(backgroundBlob);
+      previewUrls.push(plainUrl, backgroundUrl);
+      // Keep the placeholder until the images can actually be displayed.
+      await Promise.all(previewUrls.map(async (url) => {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+      }));
+      if (!isCurrentRequest()) return;
       const stamp = updatedAt ? updatedAt.replace(/[:T]/g, "-").slice(0, 19) : Date.now().toString();
       const filename = `ashare-heatmap-${market}-${period}-${stamp}.png`;
 
-      setSharePreview((current) => {
-        if (current) {
-          URL.revokeObjectURL(current.url);
-        }
-
-        return { url, filename, blob };
+      setSharePreviews({
+        plain: { url: plainUrl, filename, blob },
+        background: { url: backgroundUrl, filename, blob: backgroundBlob },
       });
+      previewsPublished = true;
     } catch {
-      toast.error(messages.shareFailed, {
-        id: "heatmap-share-generate",
-        duration: 3200,
-      });
+      if (isCurrentRequest()) setShareError(true);
     } finally {
-      setSharePending(false);
+      if (!previewsPublished) previewUrls.forEach((url) => URL.revokeObjectURL(url));
+      if (logoRaster?.kind === "bitmap") {
+        logoRaster.bitmap.close();
+      }
+      if (isCurrentRequest()) setSharePending(false);
     }
-  }, [canvasSize.width, isLightMode, market, messages, period, updatedAt]);
+  }, [canvasSize.width, isLightMode, market, messages, paintCanvas, period, updatedAt]);
 
   useHeatmapWebMcp({
-    enabled: preferencesReady,
+    enabled: preferencesReady && seed !== undefined,
+    seedStocks,
     market,
     period,
     boardFilter,
@@ -3286,12 +3114,11 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
   ]);
 
   const closeSharePreview = useCallback(() => {
-    setSharePreview((current) => {
-      if (current) {
-        URL.revokeObjectURL(current.url);
-      }
-      return null;
-    });
+    shareRequestRef.current += 1;
+    setShareDialogOpen(false);
+    setSharePending(false);
+    setShareError(false);
+    setSharePreviews(null);
   }, []);
 
   useEffect(() => {
@@ -3312,7 +3139,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
         if (shortcutRecording) {
           return;
         }
-        if (sharePreview) {
+        if (shareDialogOpen) {
           event.preventDefault();
           closeSharePreview();
           return;
@@ -3347,7 +3174,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
         return;
       }
 
-      if (sharePreview) {
+      if (shareDialogOpen) {
         return;
       }
 
@@ -3410,7 +3237,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     resetView,
     settingsOpen,
     sharePending,
-    sharePreview,
+    shareDialogOpen,
     shortcutBindings,
     shortcutRecording,
     toggleFilters,
@@ -3432,6 +3259,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
     !periodDataUnavailable && isWatchlist && treemapData?.period === period && treemapData.stockCount > 0
       ? treemapData.summary.indexChangePct
       : undefined;
+  // Keep the off-screen sidebar out of the tab order and the accessibility tree.
+  const sidebarHidden = isMobile ? !sidebarOpen : desktopSidebarCollapsed;
 
   return (
     <div
@@ -3462,7 +3291,10 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
         {!isFullscreen && (
           <aside
             className={cn(
-              "row-start-1 min-h-0 min-w-0 border-r border-border bg-card/95 text-card-foreground",
+              "row-start-1 min-h-0 min-w-0 border-r text-card-foreground",
+              isLightMode
+                ? "border-slate-900/[0.08] bg-[#f7f8fa]"
+                : "border-white/[0.065] bg-[#11141a]",
               "fixed inset-y-0 left-0 z-50 w-[280px] transform shadow-2xl transition-transform duration-300 ease-out",
               sidebarOpen ? "translate-x-0" : "-translate-x-full",
               "md:static md:z-auto md:row-span-2 md:translate-x-0 md:overflow-hidden md:shadow-none",
@@ -3471,7 +3303,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                 ? "md:pointer-events-none md:w-0 md:border-transparent md:opacity-0"
                 : "md:w-[148px] md:opacity-100 lg:w-[162px]"
             )}
-            aria-hidden={(!sidebarOpen && isMobile) || (!isMobile && desktopSidebarCollapsed)}
+            aria-hidden={sidebarHidden}
+            inert={sidebarHidden}
           >
             <div
               className={cn(
@@ -3480,12 +3313,18 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                 desktopSidebarCollapsed && "md:pointer-events-none"
               )}
             >
-              <div className={cn("flex items-center justify-between gap-2 border-b border-border px-2 py-1.5 sm:px-2.5", isEnglish && "py-1")}>
+              <div
+                className={cn(
+                  "flex items-center justify-between gap-2 border-b px-2 py-1.5 sm:px-2.5",
+                  isLightMode ? "border-slate-900/[0.075]" : "border-white/[0.06]",
+                  isEnglish && "py-1"
+                )}
+              >
                 <div className="flex min-w-0 items-center gap-2">
                   <RewardTipTrigger
                     messages={messages}
                     onOpen={openRewardSettings}
-                    className="rounded transition-opacity hover:opacity-85"
+                    className="rounded-md transition-opacity hover:opacity-85"
                   >
                     <img src="/icon.svg" alt="" className="size-7 shrink-0" decoding="async" />
                   </RewardTipTrigger>
@@ -3495,14 +3334,21 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                       isEnglish ? "text-[12px] sm:text-[13px]" : "text-[13px] sm:text-sm"
                     )}
                   >
-                    {messages.title}
+                    <Link
+                      href="/features"
+                      prefetch={false}
+                      title={messages.aboutSite}
+                      className="block truncate transition-colors hover:text-brand focus-visible:text-brand focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand"
+                    >
+                      {messages.title}
+                    </Link>
                   </h2>
                 </div>
                 <button
                   type="button"
                   onClick={() => setSidebarOpen(false)}
                   aria-label={messages.collapseSidebar}
-                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-border bg-background/70 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:hidden"
+                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-border/80 bg-background/70 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:hidden"
                 >
                   <X className="size-4" />
                 </button>
@@ -3514,11 +3360,11 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                 isEnglish && "px-1.5 py-1 sm:px-1.5"
               )}
             >
-              <div className={cn("mb-1.5 flex items-center justify-between border border-border bg-muted/18 px-1.5 py-1 text-muted-foreground", isEnglish && "mb-1 px-1.5 py-1")}>
-                <span className={cn("font-semibold uppercase tracking-[0.12em]", isEnglish ? "text-[8.5px]" : "text-[9px]")}>
+              <div className="mb-1 flex items-center justify-between px-1.5 py-1 text-muted-foreground/75">
+                <span className={cn("font-medium uppercase tracking-[0.1em]", isEnglish ? "text-[8.5px]" : "text-[9px]")}>
                   {messages.lastUpdated}
                 </span>
-                <span className={cn("inline-flex items-center gap-1 font-semibold tabular-nums text-foreground", isEnglish ? "text-[9px]" : "text-[10px]")}>
+                <span className={cn("inline-flex items-center gap-1 font-medium tabular-nums text-muted-foreground", isEnglish ? "text-[9px]" : "text-[10px]")}>
                   {loading ? (
                     <>
                       <Loader2 className="size-2.5 animate-spin text-brand" aria-hidden />
@@ -3529,7 +3375,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                   )}
                 </span>
               </div>
-              <div className={cn("space-y-1", isEnglish && "space-y-0.5")}>
+              <div className="space-y-0.5">
                 {marketOptions.map((option) => {
                   const summary = periodDataUnavailable ? undefined : marketSummaries[option];
                   const isActive = market === option;
@@ -3545,13 +3391,19 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                         }
                       }}
                       className={cn(
-                        "flex w-full min-w-0 items-center justify-between border px-1.5 py-1.5 text-left transition-colors",
+                        "relative flex w-full min-w-0 items-center justify-between rounded-md px-2 py-1.5 text-left transition-colors",
                         isEnglish && "px-1.5 py-1",
                         isActive
-                          ? "border-brand/55 bg-brand/12 text-foreground"
-                          : "border-border bg-background hover:bg-muted"
+                          ? "bg-foreground/[0.08] font-semibold text-foreground"
+                          : "text-muted-foreground hover:bg-foreground/[0.045] hover:text-foreground"
                       )}
                     >
+                      {isActive && (
+                        <span
+                          aria-hidden
+                          className="absolute bottom-1.5 left-0 top-1.5 w-[2px] rounded-full bg-foreground/85"
+                        />
+                      )}
                       <span
                         className={cn(
                           "min-w-0 pr-2 leading-tight",
@@ -3562,7 +3414,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                       </span>
                       <span
                         className={cn(
-                          "shrink-0 font-semibold tabular-nums",
+                          "shrink-0 font-medium tabular-nums",
+                          isActive && "font-semibold",
                           isEnglish ? "text-[10.5px]" : "text-[12px]"
                         )}
                         style={{
@@ -3595,13 +3448,19 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                     }
                   }}
                   className={cn(
-                    "flex w-full min-w-0 items-center justify-between border px-1.5 py-1.5 text-left transition-colors",
+                    "relative flex w-full min-w-0 items-center justify-between rounded-md px-2 py-1.5 text-left transition-colors",
                     isEnglish && "px-1.5 py-1",
                     isWatchlist
-                      ? "border-brand/55 bg-brand/12 text-foreground"
-                      : "border-border bg-background hover:bg-muted"
+                      ? "bg-foreground/[0.08] font-semibold text-foreground"
+                      : "text-muted-foreground hover:bg-foreground/[0.045] hover:text-foreground"
                   )}
                 >
+                  {isWatchlist && (
+                    <span
+                      aria-hidden
+                      className="absolute bottom-1.5 left-0 top-1.5 w-[2px] rounded-full bg-foreground/85"
+                    />
+                  )}
                   <span
                     className={cn(
                       "min-w-0 pr-2 leading-tight",
@@ -3612,7 +3471,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                   </span>
                   <span
                     className={cn(
-                      "shrink-0 font-semibold tabular-nums",
+                      "shrink-0 font-medium tabular-nums",
+                      isWatchlist && "font-semibold",
                       isEnglish ? "text-[10.5px]" : "text-[12px]"
                     )}
                     style={{
@@ -3642,29 +3502,29 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                 data-heatmap-filter-trigger
                 title={withShortcutTitle(messages.filtersOpen, shortcutBindings.filters)}
                 className={cn(
-                  "mt-1.5 flex w-full min-w-0 flex-col items-stretch gap-0.5 border px-1.5 py-1.5 text-left transition-colors",
-                  isEnglish && "mt-1 px-1.5 py-1",
+                  "mt-2 flex w-full min-w-0 flex-col items-stretch gap-0.5 rounded-md border px-2 py-1.5 text-left transition-colors",
+                  isEnglish && "mt-1.5 px-1.5 py-1",
                   activeFilterCount > 0
-                    ? "border-brand/55 bg-brand/12 text-foreground"
-                    : "border-border bg-muted/18 text-foreground hover:bg-muted"
+                    ? "border-brand/45 bg-brand/12 text-foreground"
+                    : "border-transparent bg-foreground/[0.042] text-foreground hover:bg-foreground/[0.075]"
                 )}
               >
                 <span className="flex min-w-0 items-center gap-1.5">
-                  <ListFilter className="size-3.5 shrink-0" />
+                  <ListFilter className="size-3.5 shrink-0 opacity-75" />
                   <span
                     className={cn(
-                      "min-w-0 flex-1 truncate font-semibold",
+                      "min-w-0 flex-1 truncate font-medium",
                       isEnglish ? "text-[10.5px]" : "text-[12px]"
                     )}
                   >
                     {messages.filtersTitle}
                   </span>
                   {activeFilterCount > 0 ? (
-                    <span className="inline-flex h-4 min-w-4 items-center justify-center bg-brand px-1 text-[10px] font-semibold tabular-nums text-brand-foreground">
+                    <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-brand px-1 text-[10px] font-semibold tabular-nums text-brand-foreground">
                       {activeFilterCount}
                     </span>
                   ) : (
-                    <span className="font-mono text-[10px] font-semibold text-muted-foreground">
+                    <span className="font-mono text-[10px] font-medium text-muted-foreground/80">
                       {formatShortcutLabel(shortcutBindings.filters)}
                     </span>
                   )}
@@ -3675,61 +3535,105 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                     isEnglish ? "text-[9px]" : "text-[10px]"
                   )}
                 >
-                  {activeFilterSummary || messages.filtersIdleHint}
+                  {activeFilterSummary ||
+                    `${getCompactPeriodLabel(period, locale)} · ${
+                      sizeMode === "turnover" ? messages.sizeModeTurnover : messages.sizeModeMarketCap
+                    }`}
                 </span>
               </button>
 
               {marketOverview && (
-                <div className={cn("mt-1.5 border border-border bg-muted/28 p-1.5", isEnglish && "mt-1 p-[5px]")}>
-                  <div className={cn("grid grid-cols-3 gap-2", isEnglish && "gap-1.5")}>
+                <div className={cn("mt-2 rounded-lg bg-foreground/[0.038] p-2", isEnglish && "mt-1.5 p-1.5")}>
+                  <div className={cn("grid grid-cols-3 gap-1.5", isEnglish && "gap-1")}>
                     <div className="flex min-w-0 flex-col items-center text-center">
                       <p
-                        className={cn("tracking-[0.06em]", isEnglish ? "text-[10px]" : "text-[11px]")}
-                        style={{ color: riseTextColor }}
+                        className={cn("tracking-[0.04em] text-muted-foreground/80", isEnglish ? "text-[9.5px]" : "text-[10px]")}
                       >
                         {messages.legendRise}
                       </p>
                       <p
-                        className={cn("mt-1 font-semibold tabular-nums", isEnglish ? "text-[13px]" : "text-base")}
+                        className={cn("mt-0.5 font-semibold tabular-nums", isEnglish ? "text-[12.5px]" : "text-[14px]")}
                         style={{ color: riseTextColor }}
                       >
-                        {formatCount(marketOverview.advanceCount, locale)}
+                        {statsPending ? "—" : formatCount(marketOverview.advanceCount, locale)}
                       </p>
                     </div>
                     <div className="flex min-w-0 flex-col items-center text-center">
                       <p
                         className={cn(
-                          "tracking-[0.06em] text-muted-foreground",
-                          isEnglish ? "text-[10px]" : "text-[11px]"
+                          "tracking-[0.04em] text-muted-foreground/80",
+                          isEnglish ? "text-[9.5px]" : "text-[10px]"
                         )}
                       >
                         {messages.legendFlat}
                       </p>
-                      <p className={cn("mt-1 font-semibold tabular-nums text-foreground", isEnglish ? "text-[13px]" : "text-base")}>
-                        {formatCount(marketOverview.flatCount, locale)}
+                      <p className={cn("mt-0.5 font-semibold tabular-nums text-muted-foreground", isEnglish ? "text-[12.5px]" : "text-[14px]")}>
+                        {statsPending ? "—" : formatCount(marketOverview.flatCount, locale)}
                       </p>
                     </div>
                     <div className="flex min-w-0 flex-col items-center text-center">
                       <p
-                        className={cn("tracking-[0.06em]", isEnglish ? "text-[10px]" : "text-[11px]")}
-                        style={{ color: fallTextColor }}
+                        className={cn("tracking-[0.04em] text-muted-foreground/80", isEnglish ? "text-[9.5px]" : "text-[10px]")}
                       >
                         {messages.legendFall}
                       </p>
                       <p
-                        className={cn("mt-1 font-semibold tabular-nums", isEnglish ? "text-[13px]" : "text-base")}
+                        className={cn("mt-0.5 font-semibold tabular-nums", isEnglish ? "text-[12.5px]" : "text-[14px]")}
                         style={{ color: fallTextColor }}
                       >
-                        {formatCount(marketOverview.declineCount, locale)}
+                        {statsPending ? "—" : formatCount(marketOverview.declineCount, locale)}
                       </p>
                     </div>
                   </div>
 
-                  <div className={cn("mt-2 grid grid-cols-2 items-stretch gap-1.5 border-t border-border/70 pt-2", isEnglish && "mt-1.5 gap-1 pt-1.5")}>
+                  {(() => {
+                    const breadthTotal =
+                      marketOverview.advanceCount + marketOverview.flatCount + marketOverview.declineCount;
+                    const risePct =
+                      !statsPending && breadthTotal > 0 ? (marketOverview.advanceCount / breadthTotal) * 100 : 0;
+                    const flatPct =
+                      !statsPending && breadthTotal > 0 ? (marketOverview.flatCount / breadthTotal) * 100 : 0;
+                    const fallPct =
+                      !statsPending && breadthTotal > 0 ? (marketOverview.declineCount / breadthTotal) * 100 : 0;
+
+                    return (
+                      <div
+                        aria-hidden
+                        className="mt-2 flex h-[3px] w-full overflow-hidden rounded-full bg-foreground/[0.08]"
+                      >
+                        {risePct > 0 && (
+                          <div
+                            className="h-full transition-[width] duration-300"
+                            style={{ width: `${risePct}%`, backgroundColor: riseTextColor }}
+                          />
+                        )}
+                        {flatPct > 0 && (
+                          <div
+                            className="h-full bg-muted-foreground/45 transition-[width] duration-300"
+                            style={{ width: `${flatPct}%` }}
+                          />
+                        )}
+                        {fallPct > 0 && (
+                          <div
+                            className="h-full transition-[width] duration-300"
+                            style={{ width: `${fallPct}%`, backgroundColor: fallTextColor }}
+                          />
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  <div
+                    className={cn(
+                      "mt-2 grid grid-cols-2 items-stretch gap-1.5 border-t pt-2",
+                      isLightMode ? "border-slate-900/[0.07]" : "border-white/[0.065]",
+                      isEnglish && "mt-1.5 gap-1 pt-1.5"
+                    )}
+                  >
                     <div className="flex min-w-0 flex-col">
                       <p
                         className={cn(
-                          "leading-tight tracking-[0.04em] text-muted-foreground",
+                          "leading-tight tracking-[0.04em] text-muted-foreground/80",
                           isEnglish ? "text-[9px]" : "text-[10px]"
                         )}
                       >
@@ -3737,11 +3641,11 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                       </p>
                       <p
                         className={cn(
-                          "mt-auto whitespace-nowrap pt-1 font-semibold tracking-[-0.01em] text-foreground",
-                          isEnglish ? "text-[11.5px] sm:text-[12px]" : "text-[13px] sm:text-[14px]"
+                          "mt-auto whitespace-nowrap pt-1 font-semibold tabular-nums tracking-[-0.01em] text-foreground",
+                          isEnglish ? "text-[11.5px] sm:text-[12px]" : "text-[12.5px] sm:text-[13px]"
                         )}
                       >
-                        {formatTurnoverAmount(marketOverview.turnoverAmount, locale)}
+                        {statsPending ? "—" : formatTurnoverAmount(marketOverview.turnoverAmount, locale)}
                       </p>
                     </div>
                     <div className="flex min-w-0 flex-col">
@@ -3763,7 +3667,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                         return (
                           <>
                             {isEnglish ? (
-                              <div className="space-y-0.5 text-[9px] leading-tight tracking-[0.04em] text-muted-foreground">
+                              <div className="space-y-0.5 text-[9px] leading-tight tracking-[0.04em] text-muted-foreground/80">
                                 <span className="block">{messages.comparedToYesterdayLabel}</span>
                                 <span
                                   className={cn(
@@ -3772,11 +3676,11 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                                   )}
                                   style={turnoverTrendColor ? { color: turnoverTrendColor } : undefined}
                                 >
-                                  {turnoverTrendLabel}
+                                  {statsPending || statsFromStocks ? "—" : turnoverTrendLabel}
                                 </span>
                               </div>
                             ) : (
-                              <p className="text-[10px] leading-tight tracking-[0.04em] text-muted-foreground">
+                              <p className="text-[10px] leading-tight tracking-[0.04em] text-muted-foreground/80">
                                 {messages.comparedToYesterdayLabel}
                                 <span
                                   className={cn(
@@ -3785,19 +3689,19 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                                   )}
                                   style={turnoverTrendColor ? { color: turnoverTrendColor } : undefined}
                                 >
-                                  {turnoverTrendLabel}
+                                  {statsPending || statsFromStocks ? "—" : turnoverTrendLabel}
                                 </span>
                               </p>
                             )}
                             <p
                               className={cn(
-                                "mt-auto whitespace-nowrap pt-1 font-semibold tracking-[-0.01em]",
-                                isEnglish ? "text-[11.5px] sm:text-[12px]" : "text-[13px] sm:text-[14px]",
+                                "mt-auto whitespace-nowrap pt-1 font-semibold tabular-nums tracking-[-0.01em]",
+                                isEnglish ? "text-[11.5px] sm:text-[12px]" : "text-[12.5px] sm:text-[13px]",
                                 !turnoverTrendColor && "text-muted-foreground"
                               )}
                               style={turnoverTrendColor ? { color: turnoverTrendColor } : undefined}
                             >
-                              {formatTurnoverAmount(Math.abs(marketOverview.turnoverDelta), locale)}
+                              {statsPending || statsFromStocks ? "—" : formatTurnoverAmount(Math.abs(marketOverview.turnoverDelta), locale)}
                             </p>
                           </>
                         );
@@ -3805,10 +3709,13 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                     </div>
                   </div>
 
+                  {statsFromStocks && (
+                    <p className="mt-1 text-[10px] text-muted-foreground/80">{messages.stockSummaryLabel}</p>
+                  )}
                   {treemapData?.source === "fallback" && (
                     <p
                       className={cn(
-                        "mt-2.5 text-muted-foreground",
+                        "mt-2 text-muted-foreground/80",
                         isEnglish ? "text-[10px] leading-[1.35]" : "text-[11px] leading-5"
                       )}
                     >
@@ -3820,54 +3727,46 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
 
             </div>
 
-            <div className={cn("grid grid-cols-1 gap-1.5 border-t border-border p-1.5", isEnglish && "gap-1 p-[5px]")}>
+            <div
+              className={cn(
+                "grid grid-cols-1 gap-0.5 border-t p-1.5",
+                isLightMode ? "border-slate-900/[0.075]" : "border-white/[0.06]",
+                isEnglish && "p-[5px]"
+              )}
+            >
               <Button
                 variant="outline"
                 size={isEnglish ? "xs" : "sm"}
                 className={cn(
-                  "justify-start rounded-none border-border bg-background/80 text-foreground hover:bg-muted",
-                  isEnglish && "min-w-0 px-2 text-[10.5px]"
-                )}
-                onClick={createSharePreview}
-                disabled={sharePending}
-                title={withShortcutTitle(messages.shareImage, shortcutBindings.share)}
-              >
-                <Camera className={cn(isEnglish ? "mr-1.5 size-3.5" : "mr-2 size-4")} />
-                {sharePending ? messages.generatingShareImage : messages.shareImage}
-              </Button>
-              <Button
-                variant="outline"
-                size={isEnglish ? "xs" : "sm"}
-                className={cn(
-                  "justify-start rounded-none border-border bg-background/80 text-foreground hover:bg-muted",
+                  "justify-start rounded-md border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-foreground/[0.06] hover:text-foreground dark:border-transparent dark:bg-transparent dark:hover:bg-foreground/[0.06]",
                   isEnglish && "min-w-0 px-2 text-[10.5px]"
                 )}
                 onClick={resetView}
                 title={withShortcutTitle(messages.resetView, shortcutBindings.resetView)}
               >
-                <RotateCcw className={cn(isEnglish ? "mr-1.5 size-3.5" : "mr-2 size-4")} />
+                <RotateCcw className={cn("opacity-75", isEnglish ? "mr-1.5 size-3.5" : "mr-2 size-3.5")} />
                 {messages.resetView}
               </Button>
               <Button
                 variant="outline"
                 size={isEnglish ? "xs" : "sm"}
                 className={cn(
-                  "justify-start rounded-none border-border bg-background/80 text-foreground hover:bg-muted",
+                  "justify-start rounded-md border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-foreground/[0.06] hover:text-foreground dark:border-transparent dark:bg-transparent dark:hover:bg-foreground/[0.06]",
                   isEnglish && "min-w-0 px-2 text-[10.5px]"
                 )}
                 onClick={toggleFullscreen}
                 title={withShortcutTitle(messages.enterFullscreen, shortcutBindings.fullscreen)}
               >
-                <Maximize2 className={cn(isEnglish ? "mr-1.5 size-3.5" : "mr-2 size-4")} />
+                <Maximize2 className={cn("opacity-75", isEnglish ? "mr-1.5 size-3.5" : "mr-2 size-3.5")} />
                 {messages.enterFullscreen}
               </Button>
               <Button
                 variant="outline"
                 size={isEnglish ? "xs" : "sm"}
                 className={cn(
-                  "justify-start rounded-none border-border bg-background/80 text-foreground hover:bg-muted",
+                  "justify-start rounded-md border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-foreground/[0.06] hover:text-foreground dark:border-transparent dark:bg-transparent dark:hover:bg-foreground/[0.06]",
                   isEnglish && "min-w-0 px-2 text-[10.5px]",
-                  settingsOpen && settingsTab === "watchlist" && "border-brand/55 bg-brand/12"
+                  settingsOpen && settingsTab === "watchlist" && "bg-foreground/[0.08] text-foreground"
                 )}
                 onClick={() => {
                   openWatchlistSettings();
@@ -3877,14 +3776,14 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                 }}
                 title={messages.watchlistManage}
               >
-                <Pencil className={cn(isEnglish ? "mr-1.5 size-3.5" : "mr-2 size-4")} />
+                <Pencil className={cn("opacity-75", isEnglish ? "mr-1.5 size-3.5" : "mr-2 size-3.5")} />
                 {messages.watchlistManage}
               </Button>
               <Button
                 variant="outline"
                 size={isEnglish ? "xs" : "sm"}
                 className={cn(
-                  "justify-start rounded-none border-border bg-background/80 text-foreground hover:bg-muted",
+                  "justify-start rounded-md border-transparent bg-transparent text-muted-foreground shadow-none hover:bg-foreground/[0.06] hover:text-foreground dark:border-transparent dark:bg-transparent dark:hover:bg-foreground/[0.06]",
                   isEnglish && "min-w-0 px-2 text-[10.5px]"
                 )}
                 onClick={() => {
@@ -3893,7 +3792,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                 }}
                 title={withShortcutTitle(messages.settingsTitle, shortcutBindings.settings)}
               >
-                <Settings2 className={cn(isEnglish ? "mr-1.5 size-3.5" : "mr-2 size-4")} />
+                <Settings2 className={cn("opacity-75", isEnglish ? "mr-1.5 size-3.5" : "mr-2 size-3.5")} />
                 {messages.settingsTitle}
               </Button>
               <button
@@ -3901,7 +3800,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                 onClick={() => setDesktopSidebarCollapsed(true)}
                 aria-label={messages.collapseSidebar}
                 title={withShortcutTitle(messages.collapseSidebar, shortcutBindings.sidebar)}
-                className="hidden h-8 items-center justify-center border border-border bg-background/80 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:inline-flex"
+                className="hidden h-7 items-center justify-center rounded-md text-muted-foreground/80 transition-colors hover:bg-foreground/[0.06] hover:text-foreground md:inline-flex"
               >
                 <ChevronLeft className="size-4" />
               </button>
@@ -3958,10 +3857,10 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
             {inspectorStyle && (
               <aside
                 className={cn(
-                  "pointer-events-none absolute z-30 overflow-hidden rounded-none border shadow-[0_22px_72px_rgba(0,0,0,0.36)] backdrop-blur-sm",
+                  "pointer-events-none absolute z-30 overflow-hidden rounded-lg border shadow-[0_22px_72px_rgba(0,0,0,0.36)] backdrop-blur-md",
                   isLightMode
-                    ? "border-slate-300/80 bg-white/96 text-slate-900"
-                    : "border-slate-700/80 bg-[#0f1319]/96 text-slate-100"
+                    ? "border-slate-900/[0.12] bg-white/96 text-slate-900"
+                    : "border-white/[0.10] bg-[#11151d]/96 text-slate-100"
                 )}
                 style={{
                   left: inspectorStyle.left,
@@ -4000,6 +3899,8 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                         </span>
                         <span className="text-[12px] font-medium leading-none text-white/75">
                           {formatTurnoverAmount(activeInspectorStock.marketCap, locale)}
+                          {activeInspectorStock.valueSource === "snapshot" && messages.snapshotWeightSuffix}
+                          {activeInspectorStock.valueSource === "estimate" && messages.estimatedWeightSuffix}
                         </span>
                         <span
                           className="text-[13px] font-semibold leading-none"
@@ -4082,12 +3983,15 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                           onChange={setInspectorSortKey}
                         />
                       </div>
-                      <div
-                        ref={inspectorListRef}
+                      <StockList
+                        key={JSON.stringify([activeBoardName, inspectorSortKey])}
+                        listRef={inspectorListRef}
+                        items={inspectorStocks}
                         className="overflow-y-auto"
-                        style={{ maxHeight: Math.max(140, inspectorStyle.maxHeight - 320) }}
+                        maxHeight={Math.max(140, inspectorStyle.maxHeight - 320)}
+                        estimatedRowHeight={33}
                       >
-                        {inspectorStocks.map((stock) => {
+                        {(stock, loadImage) => {
                           const isActive = stock.active;
                           const isWatchlisted = watchlistCodeSet.has(stock.code);
 
@@ -4110,7 +4014,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                               <div className="flex min-w-0 items-center gap-1">
                                 <span
                                   className={cn(
-                                    "min-w-0 font-medium leading-[1.2] [word-break:keep-all]",
+                                    "min-w-0 font-medium leading-[1.2] whitespace-nowrap",
                                     isActive && isLightMode && "font-semibold text-slate-900",
                                     isActive && !isLightMode && "font-semibold text-slate-100"
                                   )}
@@ -4129,7 +4033,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                                 )}
                               </div>
                               <img
-                                src={getSparklineUrl(stock.code)}
+                                src={loadImage ? getSparklineUrl(stock.code) : undefined}
                                 alt=""
                                 className="h-5 w-full object-contain"
                                 loading="lazy"
@@ -4160,17 +4064,17 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                               </span>
                             </div>
                           );
-                        })}
-                      </div>
+                        }}
+                      </StockList>
                     </div>
                   </>
                 )}
               </aside>
             )}
 
-            {loading && !samplePainted && <HeatmapLoadingOverlay displayMode={displayMode} messages={messages} />}
+            {loading && (!samplePainted || !visibleTreemapData) && <HeatmapLoadingOverlay displayMode={displayMode} messages={messages} />}
 
-            {samplePainted && dataSource !== "direct" && !error && (
+            {samplePainted && visibleTreemapData && (!treemapData || dataSource === "fallback") && !error && (
               <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
                 <div
                   className={cn(
@@ -4233,14 +4137,14 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
 
             {!loading && !error && isWatchlist && watchlist.length === 0 && (
               <div className="absolute inset-0 z-30 flex items-center justify-center bg-background/78 px-4 backdrop-blur-sm">
-                <div className="max-w-sm border border-border bg-card/95 px-5 py-6 text-center shadow-[0_18px_48px_rgba(0,0,0,0.18)]">
+                <div className="max-w-sm rounded-lg border border-border/80 bg-card/95 px-5 py-6 text-center shadow-[0_18px_48px_rgba(0,0,0,0.18)]">
                   <Star className="mx-auto size-6 text-muted-foreground" />
                   <h3 className="mt-3 text-sm font-semibold text-foreground">{messages.watchlistEmptyTitle}</h3>
                   <p className="mt-1.5 text-[12px] leading-5 text-muted-foreground">{messages.watchlistEmptyHint}</p>
                   <button
                     type="button"
                     onClick={openWatchlistSettings}
-                    className="mt-4 inline-flex h-8 items-center justify-center gap-1.5 border border-brand/55 bg-brand/14 px-3 text-[12px] font-semibold text-foreground transition-colors hover:bg-brand/22"
+                    className="mt-4 inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-brand/50 bg-brand/14 px-3 text-[12px] font-semibold text-foreground transition-colors hover:bg-brand/22"
                   >
                     <Plus className="size-3.5" />
                     {messages.watchlistAdd}
@@ -4260,8 +4164,10 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
         {!isFullscreen && (
           <div
             className={cn(
-              "relative col-span-1 row-start-2 border-t border-border px-3 py-1.5 sm:px-4 md:col-start-2",
-              isLightMode ? "bg-white/88 backdrop-blur-sm" : "bg-[#151a21]"
+              "relative col-span-1 row-start-2 border-t px-3 py-1.5 sm:px-4 md:col-start-2",
+              isLightMode
+                ? "border-slate-900/[0.08] bg-[#f7f8fa]"
+                : "border-white/[0.065] bg-[#11141a]"
             )}
           >
             {(loading || dataSource === "fallback" || quoteLoadProgress?.active) && !error && (
@@ -4282,15 +4188,15 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                     aria-label={messages.expandSidebar}
                     title={withShortcutTitle(messages.expandSidebar, shortcutBindings.sidebar)}
                     className={cn(
-                      "inline-flex size-7 items-center justify-center bg-transparent transition-colors hover:text-brand focus-visible:text-brand",
+                      "inline-flex size-8 md:size-7 items-center justify-center rounded-md bg-transparent transition-colors hover:text-foreground focus-visible:text-foreground",
                       !desktopSidebarCollapsed && "md:hidden",
                       desktopSidebarCollapsed && "md:inline-flex",
                       isLightMode
-                        ? "text-muted-foreground hover:bg-muted focus-visible:bg-muted"
-                        : "text-slate-400 hover:bg-white/5 focus-visible:bg-white/5"
+                        ? "text-muted-foreground hover:bg-slate-900/[0.06] focus-visible:bg-slate-900/[0.06]"
+                        : "text-slate-400 hover:bg-white/[0.06] focus-visible:bg-white/[0.06]"
                     )}
                   >
-                    {isMobile ? <Menu className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                    {isMobile ? <Menu className="size-4" /> : <ChevronRight className="size-3.5" />}
                   </button>
                 )}
                 <button
@@ -4299,23 +4205,23 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                   aria-label={isLightMode ? messages.darkMode : messages.lightMode}
                   title={isLightMode ? messages.darkMode : messages.lightMode}
                   className={cn(
-                    "inline-flex size-7 shrink-0 items-center justify-center bg-transparent transition-colors hover:text-brand focus-visible:text-brand md:hidden",
+                    "inline-flex size-8 md:size-7 shrink-0 items-center justify-center rounded-md bg-transparent transition-colors hover:text-foreground focus-visible:text-foreground md:hidden",
                     isLightMode
-                      ? "text-muted-foreground hover:bg-muted focus-visible:bg-muted"
-                      : "text-slate-400 hover:bg-white/5 focus-visible:bg-white/5"
+                      ? "text-muted-foreground hover:bg-slate-900/[0.06] focus-visible:bg-slate-900/[0.06]"
+                      : "text-slate-400 hover:bg-white/[0.06] focus-visible:bg-white/[0.06]"
                   )}
                 >
-                  {isLightMode ? <Moon className="size-3.5" /> : <Sun className="size-3.5" />}
+                  {isLightMode ? <Moon className="size-4 md:size-3.5" /> : <Sun className="size-4 md:size-3.5" />}
                 </button>
                 <RewardTipTrigger
                   messages={messages}
                   onOpen={openRewardSettings}
                   side="top"
                   className={cn(
-                    "size-7 rounded-full text-muted-foreground focus-visible:text-brand",
+                    "hidden size-7 rounded-md text-muted-foreground focus-visible:text-foreground md:inline-flex",
                     isLightMode
-                      ? "hover:bg-muted focus-visible:bg-muted"
-                      : "text-slate-400 hover:bg-white/5 focus-visible:bg-white/5"
+                      ? "hover:bg-slate-900/[0.06] focus-visible:bg-slate-900/[0.06]"
+                      : "text-slate-400 hover:bg-white/[0.06] focus-visible:bg-white/[0.06]"
                   )}
                 />
                 <a
@@ -4337,7 +4243,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
               </div>
 
               <div className="flex min-w-0 flex-1 justify-center overflow-hidden px-0.5 sm:px-2">
-                <div className="flex items-center gap-1 md:hidden">
+                <div className="flex items-center gap-1.5 md:hidden">
                   <button
                     type="button"
                     onClick={toggleFilters}
@@ -4345,15 +4251,15 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                     aria-pressed={filtersOpen}
                     title={messages.filtersOpen}
                     className={cn(
-                      "inline-flex size-7 items-center justify-center bg-transparent transition-colors hover:text-brand focus-visible:text-brand",
+                      "inline-flex size-8 items-center justify-center rounded-md bg-transparent transition-colors hover:text-foreground focus-visible:text-foreground",
                       filtersOpen || activeFilterCount > 0
-                        ? "text-brand hover:bg-brand/12 focus-visible:bg-brand/12"
+                        ? "bg-brand/14 text-brand hover:bg-brand/18 focus-visible:bg-brand/18"
                         : isLightMode
-                          ? "text-muted-foreground hover:bg-muted focus-visible:bg-muted"
-                          : "text-slate-400 hover:bg-white/5 focus-visible:bg-white/5"
+                          ? "text-muted-foreground hover:bg-slate-900/[0.06] focus-visible:bg-slate-900/[0.06]"
+                          : "text-slate-400 hover:bg-white/[0.06] focus-visible:bg-white/[0.06]"
                     )}
                   >
-                    <ListFilter className="size-3.5" />
+                    <ListFilter className="size-4" />
                   </button>
                   <button
                     type="button"
@@ -4361,44 +4267,30 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                     aria-label={messages.resetView}
                     title={messages.resetView}
                     className={cn(
-                      "inline-flex size-7 items-center justify-center bg-transparent transition-colors hover:text-brand focus-visible:text-brand",
+                      "inline-flex size-8 items-center justify-center rounded-md bg-transparent transition-colors hover:text-foreground focus-visible:text-foreground",
                       isLightMode
-                        ? "text-muted-foreground hover:bg-muted focus-visible:bg-muted"
-                        : "text-slate-400 hover:bg-white/5 focus-visible:bg-white/5"
+                        ? "text-muted-foreground hover:bg-slate-900/[0.06] focus-visible:bg-slate-900/[0.06]"
+                        : "text-slate-400 hover:bg-white/[0.06] focus-visible:bg-white/[0.06]"
                     )}
                   >
-                    <RotateCcw className="size-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={toggleFullscreen}
-                    aria-label={messages.enterFullscreen}
-                    title={messages.enterFullscreen}
-                    className={cn(
-                      "inline-flex size-7 items-center justify-center bg-transparent transition-colors hover:text-brand focus-visible:text-brand",
-                      isLightMode
-                        ? "text-muted-foreground hover:bg-muted focus-visible:bg-muted"
-                        : "text-slate-400 hover:bg-white/5 focus-visible:bg-white/5"
-                    )}
-                  >
-                    <Maximize2 className="size-3.5" />
+                    <RotateCcw className="size-4" />
                   </button>
                 </div>
 
                 <div className="hidden w-full min-w-0 max-w-52 items-center gap-1 sm:gap-1.5 md:flex md:max-w-56">
                   <TrendingDown
-                    className="size-2.5 shrink-0 sm:size-3"
+                    className="size-2.5 shrink-0 opacity-80 sm:size-3"
                     style={{ color: fallTextColor }}
                     aria-label={messages.legendFall}
                   />
                   <div className="relative min-w-0 flex-1 overflow-hidden">
                     <div
-                      className="h-2.5 w-full rounded-full shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)] sm:h-3.5"
+                      className="h-2.5 w-full rounded-full shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)] sm:h-3"
                       style={{ background: legendGradient }}
                     />
                     <div
-                      className="pointer-events-none absolute inset-0 flex items-center justify-between px-0.5 text-[7px] font-semibold tabular-nums leading-none text-white sm:px-1 sm:text-[8px] md:text-[9px]"
-                      style={{ textShadow: "0 1px 2px rgba(0, 0, 0, 0.55)" }}
+                      className="pointer-events-none absolute inset-0 flex items-center justify-between px-1 text-[7px] font-semibold tabular-nums leading-none text-white sm:px-1.5 sm:text-[8px] md:text-[9px]"
+                      style={{ textShadow: "0 1px 2px rgba(0, 0, 0, 0.45)" }}
                     >
                       {legendTicks.map((tick) => (
                         <span key={tick}>{tick === 0 ? "0" : formatCompactChange(tick)}</span>
@@ -4406,7 +4298,7 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                     </div>
                   </div>
                   <TrendingUp
-                    className="size-2.5 shrink-0 sm:size-3"
+                    className="size-2.5 shrink-0 opacity-80 sm:size-3"
                     style={{ color: riseTextColor }}
                     aria-label={messages.legendRise}
                   />
@@ -4414,22 +4306,6 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
               </div>
 
               <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-                <a
-                  href={githubProjectUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  aria-label={messages.githubProject}
-                  title={messages.githubProject}
-                  className={cn(
-                    "inline-flex size-7 items-center justify-center bg-transparent transition-colors hover:text-brand focus-visible:text-brand md:hidden",
-                    isLightMode
-                      ? "text-muted-foreground hover:bg-muted focus-visible:bg-muted"
-                      : "text-slate-400 hover:bg-white/5 focus-visible:bg-white/5"
-                  )}
-                >
-                  <GitHubMark className="size-3.5 opacity-80" />
-                </a>
-
                 <div className="group relative hidden shrink-0 md:block">
                   <button
                     type="button"
@@ -4440,20 +4316,20 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                       setSettingsOpen(true);
                     }}
                     className={cn(
-                      "inline-flex size-7 items-center justify-center bg-transparent transition-colors hover:text-brand focus-visible:text-brand",
+                      "inline-flex size-8 md:size-7 items-center justify-center rounded-md bg-transparent transition-colors hover:text-foreground focus-visible:text-foreground",
                       isLightMode
-                        ? "text-muted-foreground hover:bg-muted focus-visible:bg-muted"
-                        : "text-slate-400 hover:bg-white/5 focus-visible:bg-white/5"
+                        ? "text-muted-foreground hover:bg-slate-900/[0.06] focus-visible:bg-slate-900/[0.06]"
+                        : "text-slate-400 hover:bg-white/[0.06] focus-visible:bg-white/[0.06]"
                     )}
                   >
                     <Info className="size-3.5" />
                   </button>
                   <div
                     className={cn(
-                      "pointer-events-none absolute bottom-full right-0 z-40 mb-2 w-64 border p-2 text-[11px] leading-5 opacity-0 shadow-[0_18px_48px_rgba(0,0,0,0.35)] backdrop-blur-sm transition-opacity group-hover:opacity-100 group-focus-within:opacity-100",
+                      "pointer-events-none absolute bottom-full right-0 z-40 mb-2 w-64 rounded-lg border p-2.5 text-[11px] leading-5 opacity-0 shadow-[0_18px_48px_rgba(0,0,0,0.35)] backdrop-blur-md transition-opacity group-hover:opacity-100 group-focus-within:opacity-100",
                       isLightMode
-                        ? "border-border bg-white/96 text-popover-foreground shadow-[0_12px_36px_rgba(15,23,42,0.12)]"
-                        : "border-slate-700/90 bg-[#0f1319]/96 text-slate-300"
+                        ? "border-slate-900/[0.10] bg-white/96 text-popover-foreground shadow-[0_12px_36px_rgba(15,23,42,0.12)]"
+                        : "border-white/[0.10] bg-[#12161e]/96 text-slate-300"
                     )}
                   >
                     <p>{areaTipMessage.replace(/^·\s*/, "")}</p>
@@ -4480,13 +4356,13 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                     shortcutBindings.displayMode
                   )}
                   className={cn(
-                    "hidden size-7 shrink-0 items-center justify-center bg-transparent transition-colors hover:text-brand focus-visible:text-brand md:inline-flex",
+                    "hidden size-7 shrink-0 items-center justify-center rounded-md bg-transparent transition-colors hover:text-foreground focus-visible:text-foreground md:inline-flex",
                     isLightMode
-                      ? "text-muted-foreground hover:bg-muted focus-visible:bg-muted"
-                      : "text-slate-400 hover:bg-white/5 focus-visible:bg-white/5"
+                      ? "text-muted-foreground hover:bg-slate-900/[0.06] focus-visible:bg-slate-900/[0.06]"
+                      : "text-slate-400 hover:bg-white/[0.06] focus-visible:bg-white/[0.06]"
                   )}
                 >
-                  {isLightMode ? <Moon className="size-3.5" /> : <Sun className="size-3.5" />}
+                  {isLightMode ? <Moon className="size-4 md:size-3.5" /> : <Sun className="size-4 md:size-3.5" />}
                 </button>
 
                 <button
@@ -4496,15 +4372,15 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                   aria-pressed={thumbnailMode}
                   title={messages.thumbnailModeLabel}
                   className={cn(
-                    "hidden size-7 shrink-0 items-center justify-center bg-transparent transition-colors hover:text-brand focus-visible:text-brand md:inline-flex",
+                    "inline-flex size-8 md:size-7 shrink-0 items-center justify-center rounded-md bg-transparent transition-colors hover:text-foreground focus-visible:text-foreground",
                     thumbnailMode
-                      ? "text-brand hover:bg-brand/12 focus-visible:bg-brand/12"
+                      ? "bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.12] focus-visible:bg-foreground/[0.12]"
                       : isLightMode
-                        ? "text-muted-foreground hover:bg-muted focus-visible:bg-muted"
-                        : "text-slate-400 hover:bg-white/5 focus-visible:bg-white/5"
+                        ? "text-muted-foreground hover:bg-slate-900/[0.06] focus-visible:bg-slate-900/[0.06]"
+                        : "text-slate-400 hover:bg-white/[0.06] focus-visible:bg-white/[0.06]"
                   )}
                 >
-                  <LayoutGrid className="size-3.5" />
+                  <LayoutGrid className="size-4 md:size-3.5" />
                 </button>
 
                 <button
@@ -4513,9 +4389,14 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
                   disabled={sharePending}
                   aria-label={sharePending ? messages.generatingShareImage : messages.shareToApps}
                   title={withShortcutTitle(messages.shareImage, shortcutBindings.share)}
-                  className="inline-flex items-center gap-1 rounded-[14px] bg-brand px-1.5 py-1 text-[10px] font-semibold text-brand-foreground shadow-[0_2px_8px_color-mix(in_srgb,var(--brand)_38%,transparent)] transition-all hover:bg-brand/90 hover:shadow-[0_4px_12px_color-mix(in_srgb,var(--brand)_48%,transparent)] disabled:opacity-60 sm:px-2 sm:text-[11px]"
+                  className={cn(
+                    "inline-flex items-center justify-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-medium transition-colors disabled:opacity-60 max-sm:size-8 max-sm:p-0 sm:h-7 sm:px-2.5 sm:text-[11px]",
+                    isLightMode
+                      ? "border-slate-900/[0.12] bg-slate-900/[0.05] text-slate-800 hover:bg-slate-900/[0.09]"
+                      : "border-white/[0.10] bg-white/[0.065] text-slate-100 hover:bg-white/[0.11]"
+                  )}
                 >
-                  <Share2 className="size-3" />
+                  <Share2 className="size-3.5 sm:size-3 opacity-85" />
                   <span className="hidden sm:inline">
                     {sharePending ? messages.generatingShareImage : messages.shareToApps}
                   </span>
@@ -4539,6 +4420,15 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
           sortKey={inspectorSortKey}
           isInWatchlist={Boolean(activeInspectorStock && watchlistCodes.includes(activeInspectorStock.code))}
           onSortChange={setInspectorSortKey}
+          onTap={(tap) => {
+            // The sheet opens immediately. A second tap at the same position
+            // still belongs to the chart, before a sheet action can fire.
+            const previous = touchStateRef.current.lastTap;
+            touchStateRef.current.lastTap = null;
+            if (!isDoubleTap(previous, tap)) return false;
+            toggleBoardFilter(selectedBoardName);
+            return true;
+          }}
           onClose={closeMobileSheet}
           onSelectStock={setSelectedStockCode}
           onToggleWatchlist={() => {
@@ -4632,55 +4522,138 @@ export function MarketHeatmap({ locale: initialLocale }: { locale: Locale }) {
         />
       )}
 
-      {sharePreview && (
-        <div className="absolute inset-0 z-[10020] flex items-center justify-center bg-black/72 p-2 backdrop-blur-sm sm:p-3">
-          <div className="flex max-h-[min(96vh,100%)] w-full max-w-[min(96vw,90rem)] flex-col border border-border bg-card text-card-foreground shadow-[0_24px_80px_rgba(0,0,0,0.45)]">
-            <div className="flex items-center justify-between border-b border-border px-4 py-3">
-              <div>
-                <h3 className="text-base font-semibold">{messages.sharePreviewTitle}</h3>
-              </div>
+      {shareDialogOpen && (
+        <div
+          className="absolute inset-0 z-[10020] flex items-center justify-center bg-black/72 p-2 backdrop-blur-sm sm:p-3"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              closeSharePreview();
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="share-preview-title"
+            onKeyDown={(event) => {
+              if (event.key !== "Tab") return;
+              const controls = event.currentTarget.querySelectorAll<HTMLElement>(
+                'button:not(:disabled), input:not(:disabled)'
+              );
+              const first = controls[0];
+              const last = controls[controls.length - 1];
+              if (event.shiftKey && document.activeElement === first) {
+                event.preventDefault();
+                last?.focus();
+              } else if (!event.shiftKey && document.activeElement === last) {
+                event.preventDefault();
+                first?.focus();
+              }
+            }}
+            className="flex max-h-[min(96dvh,100%)] max-w-full flex-col overflow-hidden rounded-xl border border-border/80 bg-card text-card-foreground shadow-[0_24px_80px_rgba(0,0,0,0.45)]"
+            // Size the dialog to the image instead of the viewport, so there is no dead space beside it.
+            style={{
+              width: `max(min(96vw, 90rem, calc((96dvh - 11rem) * ${shareAspectRatio} + 2rem)), min(96vw, 26rem))`,
+            }}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-border/80 py-2 pl-4 pr-2">
+              <h3 id="share-preview-title" className="text-base font-semibold">{messages.sharePreviewTitle}</h3>
               <button
+                ref={shareCloseButtonRef}
                 type="button"
                 onClick={closeSharePreview}
-                className="inline-flex size-9 items-center justify-center border border-border bg-background/70 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                className="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                 aria-label={messages.closePreview}
+                title={messages.closePreview}
               >
                 <X className="size-4" />
               </button>
             </div>
 
-            <div className={cn("min-h-0 flex-1 overflow-auto p-3 sm:p-4", isLightMode ? "bg-muted/45" : "bg-[#0f1319]")}>
-              <img
+            <div
+              aria-busy={sharePending}
+              className={cn("flex min-h-0 flex-1 items-center justify-center overflow-hidden p-3 sm:p-4", isLightMode ? "bg-muted/45" : "bg-[#0d1016]")}
+            >
+              {sharePreview ? <img
                 src={sharePreview.url}
                 alt={messages.sharePreviewTitle}
                 className={cn(
-                  "mx-auto h-auto max-h-[calc(96vh-9.5rem)] w-auto max-w-full object-contain border shadow-[0_18px_60px_rgba(0,0,0,0.32)]",
-                  isLightMode ? "border-border bg-background" : "border-slate-700/80 bg-[#10141b]"
+                  "mx-auto h-auto max-h-[calc(96dvh-11rem)] w-auto max-w-full rounded-md object-contain border shadow-[0_18px_60px_rgba(0,0,0,0.32)]",
+                  isLightMode ? "border-border bg-background" : "border-white/10 bg-[#0d1016]"
                 )}
-              />
+              /> : shareError ? (
+                <div role="alert" className="flex flex-col items-center gap-4 px-4 py-16 text-center">
+                  <p className="text-sm text-muted-foreground">{messages.shareFailed}</p>
+                  <Button variant="outline" className="rounded-md" onClick={() => void createSharePreview()}>
+                    <RotateCcw className="mr-2 size-4" />
+                    {messages.shareRetry}
+                  </Button>
+                </div>
+              ) : (
+                <div className="relative max-h-[calc(96dvh-11rem)] w-full overflow-hidden rounded-md border border-border/70 bg-background/40 p-3 sm:p-4" style={{ aspectRatio: shareAspectRatio }}>
+                  <div aria-hidden="true" className="flex h-full flex-col gap-3 opacity-60 motion-safe:animate-pulse">
+                    <div className="h-3 w-28 shrink-0 rounded-sm bg-muted-foreground/20" />
+                    <div className="grid min-h-0 flex-1 grid-cols-3 grid-rows-3 gap-2">
+                      <div className="col-span-2 row-span-2 bg-muted-foreground/15" />
+                      <div className="bg-muted-foreground/20" />
+                      <div className="bg-muted-foreground/10" />
+                      <div className="bg-muted-foreground/20" />
+                      <div className="col-span-2 bg-muted-foreground/10" />
+                    </div>
+                    <div className="mx-auto h-2 w-36 shrink-0 rounded-sm bg-muted-foreground/15" />
+                  </div>
+                  <div role="status" className="absolute inset-0 flex items-center justify-center">
+                    <div className="flex items-center gap-2 rounded-md border border-border bg-card/95 px-4 py-3 text-sm text-foreground shadow-lg">
+                      <Loader2 aria-hidden="true" className="size-4 text-brand motion-safe:animate-spin" />
+                      {messages.sharePreparing}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border px-4 py-3">
+            <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-3 border-t border-border/80 px-4 py-3">
+              <label className="mr-auto flex cursor-pointer items-center gap-2 text-sm text-muted-foreground max-sm:basis-full">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={shareBackgroundEnabled}
+                  onChange={(event) => setShareBackgroundEnabled(event.target.checked)}
+                  className="peer sr-only"
+                />
+                <span
+                  aria-hidden="true"
+                  className="relative h-5 w-9 shrink-0 rounded-full bg-muted-foreground/35 transition-colors after:absolute after:left-0.5 after:top-0.5 after:size-4 after:rounded-full after:bg-white after:shadow-sm after:transition-transform peer-checked:bg-brand peer-checked:after:translate-x-4 peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-card"
+                />
+                {messages.shareBackground}
+              </label>
               <Button
                 variant="outline"
-                className="rounded-none border-border bg-background/80 text-foreground hover:bg-muted"
+                className="rounded-md border-border/80 bg-background/80 text-foreground hover:bg-muted"
                 onClick={downloadSharePreview}
+                disabled={!sharePreview || sharePending}
               >
                 <Download className="mr-2 size-4" />
                 {messages.downloadImage}
               </Button>
               <Button
-                variant="outline"
-                className="rounded-none border-border bg-background/80 text-foreground hover:bg-muted"
+                variant={canShareSystem ? "outline" : "default"}
+                className={
+                  canShareSystem
+                    ? "rounded-md border-border/80 bg-background/80 text-foreground hover:bg-muted"
+                    : "rounded-md border-transparent bg-brand text-brand-foreground hover:bg-brand/90"
+                }
                 onClick={copySharePreview}
+                disabled={!sharePreview || sharePending}
               >
                 <Copy className="mr-2 size-4" />
                 {messages.copyImage}
               </Button>
               {canShareSystem && (
                 <Button
-                  className="rounded-none border-transparent bg-brand text-brand-foreground shadow-[0_2px_10px_color-mix(in_srgb,var(--brand)_38%,transparent)] hover:bg-brand/90"
+                  className="rounded-md border-transparent bg-brand text-brand-foreground hover:bg-brand/90"
                   onClick={shareSystemPreview}
+                  disabled={!sharePreview || sharePending}
                 >
                   <Share2 className="mr-2 size-4" />
                   {messages.shareToApps}
